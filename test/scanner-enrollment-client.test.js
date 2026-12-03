@@ -1,6 +1,9 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
-const { exchangeScannerEnrollment, scannerRegistrationCredentials } = require("../scanner-enrollment-client");
+const { exchangeScannerEnrollment, scannerRegistrationCredentials, writeEnrollmentReceipt } = require("../scanner-enrollment-client");
 
 const input = {
   baseUrl: "https://scanner.example.test",
@@ -47,4 +50,21 @@ test("a provisioned bridge sends only its scoped credential and rejects a malfor
   assert.deepEqual(scannerRegistrationCredentials({ enrollmentCredential: credential, sharedSecret: "fixture-shared" }), { enrollment_credential: credential });
   assert.deepEqual(scannerRegistrationCredentials({ sharedSecret: "fixture-shared" }), { shared_secret: "fixture-shared" });
   assert.throws(() => scannerRegistrationCredentials({ enrollmentCredential: "malformed", sharedSecret: "fixture-shared" }), /CREDENTIAL_INVALID/);
+});
+
+test("a successful exchange returns the receipt through the prepared file and never overwrites it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scanner enrollment "));
+  try {
+    const output = path.join(dir, "receipt.json");
+    let attempts = 0;
+    const exchange = async () => { attempts++; return { installationId: input.installationId, credential }; };
+    await assert.rejects(writeEnrollmentReceipt(input, output, exchange), /ENOENT/);
+    fs.closeSync(fs.openSync(output, "wx", 0o600));
+    assert.equal(await writeEnrollmentReceipt(input, output, exchange), undefined);
+    assert.deepEqual(JSON.parse(fs.readFileSync(output)), { installationId: input.installationId, credential });
+    await assert.rejects(writeEnrollmentReceipt(input, output, exchange), /RECEIPT_INVALID/);
+    assert.equal(attempts, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

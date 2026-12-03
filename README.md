@@ -283,6 +283,8 @@ Flujo:
 
 ## Paquete de instalación .exe
 
+Para enrolar el puente, generá un código desde la pantalla de lectores de la app con el nombre del puesto. Desde una sesión de administrador, ejecutá el instalador del paquete con `--enroll --base-url <origen-https-de-la-app>`. La ventana pide el código corto. El instalador guarda la credencial del puesto con acceso restringido y muestra cuándo se registra el agente y qué lectores están abiertos. Una reinstalación reutiliza la credencial y el identificador guardados.
+
 Build:
 
 ```powershell

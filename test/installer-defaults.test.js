@@ -258,11 +258,29 @@ test("the four implementations of the station-name normalization are the same al
 
 test("config access: the secret file is SYSTEM and Administrators only, ordinary users can only write the ui folder, and failing to restrict stops the install", () => {
   const access = fn(installer, "Set-ConfigAccess");
-  assert.match(access, /icacls\.exe \$ConfigPath \/inheritance:r \/grant:r '\*S-1-5-18:\(F\)' '\*S-1-5-32-544:\(F\)'/);
+  const privateAccess = fn(installer, "Set-PrivateScannerPath");
+  assert.match(privateAccess, /SetAccessRuleProtection\(\$true, \$false\)/);
+  assert.match(privateAccess, /foreach \(\$sid in @\('S-1-5-18', 'S-1-5-32-544'\)\)/);
+  assert.match(privateAccess, /Set-Acl -LiteralPath \$Path -AclObject \$acl/);
+  assert.match(access, /Set-PrivateScannerPath -Path \$ConfigPath/);
   assert.equal(/S-1-5-32-545/.test(access.slice(0, access.indexOf("$uiPath"))), false, "Users are granted on the config file");
   assert.match(access, /icacls\.exe \$uiPath \/grant '\*S-1-5-32-545:\(OI\)\(CI\)\(M\)'/);
-  assert.match(access, /if \(\$LASTEXITCODE -ne 0\) \{\s*throw "No se pudo restringir/);
-  assert.match(fn(installer, "Write-BridgeConfig"), /Set-ConfigAccess -ConfigPath \$configPath -InstallPath \$InstallPath/);
+  const write = fn(installer, "Write-BridgeConfig");
+  assert.match(write, /Set-PrivateScannerPath -Path \$stage[\s\S]+WriteAllText\(\$stage, \$json[\s\S]+File\]::Replace\(\$stage, \$configPath, \[NullString\]::Value\)/);
+  assert.match(write, /Set-ConfigAccess -ConfigPath \$configPath -InstallPath \$InstallPath/);
+});
+
+test("enrollment opens a GUI before stopping the bridge and records identity before its credential", () => {
+  const dialog = fn(installer, "Read-ScannerEnrollmentCode");
+  assert.match(dialog, /Windows\.Forms\.Form/);
+  assert.match(dialog, /UseSystemPasswordChar = \$true/);
+  assert.match(dialog, /SCANNER_ENROLLMENT_CANCELLED/);
+  const exchange = fn(installer, "Prepare-ScannerEnrollment");
+  assert.match(exchange, /Set-PrivateScannerPath -Path \$scratch -Directory[\s\S]+\$request \| & \$node[\s\S]+'--exchange-to-file'/);
+  assert.doesNotMatch(exchange, /Write-Host.*(code|credential|receipt)/i);
+  assert.ok(installer.indexOf("$pendingEnrollment = Prepare-ScannerEnrollment") < installer.indexOf("Invoke-Runner -Mode 'stop-task'"));
+  assert.match(installer, /Save-ScannerInstallationIdentity -InstallPath \$config\.InstallRoot -InstallationId \$pendingEnrollment\.installationId[\s\S]+Write-BridgeConfig -Cfg \$config/);
+  assert.match(launcher, /if \(toBoolean\(args\.enroll, false\)\)[\s\S]+installArgs\.push\("-Enroll"\)/);
 });
 
 test("the installer declares the intentional migration to the preflight and protects the reader identity from the copy", () => {

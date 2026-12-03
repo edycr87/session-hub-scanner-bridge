@@ -33,7 +33,9 @@
   [switch]$ArchiveLegacy,
   # Print what -ArchiveLegacy would do and stop. Changes nothing.
   [switch]$PlanOnly,
-  [switch]$ReconfigureReaders
+  [switch]$ReconfigureReaders,
+  [switch]$Enroll,
+  [string]$AutoReaderUsbIds = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -54,6 +56,12 @@ function Assert-Administrator {
   }
 }
 Assert-Administrator
+$script:PreservedOptionalConfig = @{}
+$script:PreservedEnrollmentHost = ''
+
+if ($Enroll -and ($ArchiveLegacy -or $PlanOnly -or $ReconfigureReaders -or $SharedSecret -or $args.Count)) {
+  throw 'El enrolamiento se ejecuta por separado de la migración, la reconfiguración y la clave compartida.'
+}
 
 if ($ReconfigureReaders) {
   $allowed = @('ReconfigureReaders', 'ReadersJson', 'InstallRoot')
@@ -459,6 +467,7 @@ function Merge-PreservedConfig {
       $script:PreservedOptionalConfig[$optional] = $stored.$optional
     }
   }
+  if ($script:PreservedOptionalConfig.enrollment_credential) { $script:PreservedEnrollmentHost = [string]$stored.host_id }
 }
 
 function Get-PlannedReaders {
@@ -571,9 +580,38 @@ function Write-BridgeConfig {
   }
 
   $json = $payload | ConvertTo-Json -Depth 5
-  Set-Content -Path $configPath -Value $json -Encoding UTF8
+  $stage = Join-Path $InstallPath ('scanner-config-' + [guid]::NewGuid().ToString('N') + '.tmp')
+  try {
+    [IO.File]::Create($stage).Dispose()
+    Set-PrivateScannerPath -Path $stage
+    [IO.File]::WriteAllText($stage, $json, [Text.UTF8Encoding]::new($false))
+    if (Test-Path -LiteralPath $configPath -PathType Leaf) {
+      Set-PrivateScannerPath -Path $configPath
+      [IO.File]::Replace($stage, $configPath, [NullString]::Value)
+    } else {
+      [IO.File]::Move($stage, $configPath)
+    }
+  } finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
+  }
   Set-Content -Path $installedVersionPath -Value $Version -Encoding ASCII
   Set-ConfigAccess -ConfigPath $configPath -InstallPath $InstallPath
+}
+
+function Set-PrivateScannerPath {
+  param([string]$Path, [switch]$Directory)
+
+  $acl = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+  $acl.SetAccessRuleProtection($true, $false)
+  $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+  $acl.SetOwner($administrators)
+  foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+    $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+    $inherit = if ($Directory) { [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' } else { [Security.AccessControl.InheritanceFlags]::None }
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', $inherit, 'None', 'Allow')
+    $acl.AddAccessRule($rule)
+  }
+  Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
 # The config can hold the shared secret: only SYSTEM and Administrators may read
@@ -586,10 +624,7 @@ function Set-ConfigAccess {
     [Parameter(Mandatory = $true)][string]$InstallPath
   )
 
-  & icacls.exe $ConfigPath /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
-  if ($LASTEXITCODE -ne 0) {
-    throw "No se pudo restringir el acceso a scanner-bridge-config.json (icacls codigo $LASTEXITCODE). Se detiene: el secreto no puede quedar legible por usuarios comunes."
-  }
+  Set-PrivateScannerPath -Path $ConfigPath
 
   $uiPath = Join-Path $InstallPath 'ui'
   if (-not (Test-Path -LiteralPath $uiPath)) {
@@ -599,6 +634,160 @@ function Set-ConfigAccess {
   if ($LASTEXITCODE -ne 0) {
     Write-Warning "No se pudo dar acceso de escritura a la carpeta ui (icacls codigo $LASTEXITCODE). El icono pedira elevacion para elegir el lector."
   }
+}
+
+function Read-ScannerEnrollmentCode {
+  param([string]$StationName, [uri]$Origin)
+
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -AssemblyName System.Drawing
+  $form = [Windows.Forms.Form]::new()
+  try {
+    $form.Text = 'Vincular el puente de lectores'
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ClientSize = [Drawing.Size]::new(400, 155)
+    $caption = [Windows.Forms.Label]::new()
+    $caption.SetBounds(16, 12, 368, 58)
+    $caption.Text = "Puesto $StationName · $($Origin.Host)`r`nIngresá los 12 caracteres del código que generaste en la app."
+    $box = [Windows.Forms.TextBox]::new()
+    $box.SetBounds(16, 75, 368, 24)
+    $box.CharacterCasing = 'Upper'
+    $box.UseSystemPasswordChar = $true
+    $box.MaxLength = 12
+    $confirm = [Windows.Forms.Button]::new()
+    $confirm.SetBounds(194, 113, 90, 28)
+    $confirm.Text = 'Vincular'
+    $confirm.DialogResult = 'OK'
+    $confirm.Enabled = $false
+    $box.Add_TextChanged(({ $confirm.Enabled = $box.Text -cmatch '^[A-Z2-7]{12}$' }).GetNewClosure())
+    $cancel = [Windows.Forms.Button]::new()
+    $cancel.SetBounds(294, 113, 90, 28)
+    $cancel.Text = 'Cancelar'
+    $cancel.DialogResult = 'Cancel'
+    $form.Controls.AddRange([Windows.Forms.Control[]]@($caption, $box, $confirm, $cancel))
+    $form.AcceptButton = $confirm
+    $form.CancelButton = $cancel
+    $form.ActiveControl = $box
+    if ($form.ShowDialog() -ne 'OK') { throw 'SCANNER_ENROLLMENT_CANCELLED' }
+    $code = $box.Text
+    $box.Clear()
+    if ($code -cnotmatch '^[A-Z2-7]{12}$') { throw 'SCANNER_ENROLLMENT_INPUT_INVALID' }
+    return $code
+  } finally {
+    $form.Dispose()
+  }
+}
+
+function Prepare-ScannerEnrollment {
+  param([hashtable]$Cfg, [string]$SourceRoot)
+
+  try { $origin = [uri]$Cfg.BaseUrl } catch { throw 'SCANNER_ENROLLMENT_HTTPS_REQUIRED' }
+  if (-not $origin.IsAbsoluteUri -or $origin.Scheme -ne 'https' -or $origin.AbsolutePath -ne '/' -or $origin.UserInfo -or $origin.Query -or $origin.Fragment) {
+    throw 'SCANNER_ENROLLMENT_HTTPS_REQUIRED'
+  }
+  $node = Join-Path $SourceRoot 'node.exe'
+  if (-not (Test-Path -LiteralPath $node -PathType Leaf)) { throw 'SCANNER_ENROLLMENT_PORTABLE_NODE_REQUIRED' }
+  $identityPath = Join-Path $Cfg.InstallRoot 'installation-id.json'
+  $existingId = if (Test-Path -LiteralPath $identityPath -PathType Leaf) {
+    try { [string]([IO.File]::ReadAllText($identityPath).TrimStart([char]0xFEFF) | ConvertFrom-Json).installation_id }
+    catch { throw 'SCANNER_ENROLLMENT_INSTALLATION_ID_INVALID' }
+  } else { '' }
+  if ((Test-Path -LiteralPath $identityPath) -and $existingId -notmatch '^[A-Za-z0-9_-]{8,64}$') {
+    throw 'SCANNER_ENROLLMENT_INSTALLATION_ID_INVALID'
+  }
+  $installationId = if ($existingId) { $existingId } else { [guid]::NewGuid().ToString('N') }
+  $code = Read-ScannerEnrollmentCode -StationName $Cfg.HostId -Origin $origin
+  $scratch = Join-Path ([IO.Path]::GetTempPath()) ('scanner-enrollment-' + [guid]::NewGuid().ToString('N'))
+  try {
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    Set-PrivateScannerPath -Path $scratch -Directory
+    $receiptPath = Join-Path $scratch 'receipt.json'
+    [IO.File]::Create($receiptPath).Dispose()
+    $request = @{ baseUrl = $origin.AbsoluteUri; hostId = $Cfg.HostId; installationId = $installationId; code = $code } | ConvertTo-Json -Compress
+    $result = $request | & $node (Join-Path $SourceRoot 'scanner-enrollment-client.js') '--exchange-to-file' $receiptPath | Out-String
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+      try { $errorCode = [string]($result | ConvertFrom-Json).code } catch { $errorCode = '' }
+      if ($errorCode -match '^SCANNER_ENROLLMENT_[A-Z_]+$') { throw $errorCode }
+      throw 'SCANNER_ENROLLMENT_RECEIPT_UNAVAILABLE'
+    }
+    try { $receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json }
+    catch { throw 'SCANNER_ENROLLMENT_RECEIPT_UNAVAILABLE' }
+    if ($receipt.installationId -cne $installationId -or $receipt.credential -cnotmatch '^seh1_[A-Za-z0-9_-]{43}$') {
+      throw 'SCANNER_ENROLLMENT_RESPONSE_INVALID'
+    }
+    return $receipt
+  } finally {
+    if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+  }
+}
+
+function Save-ScannerInstallationIdentity {
+  param([string]$InstallPath, [string]$InstallationId)
+
+  $path = Join-Path $InstallPath 'installation-id.json'
+  if (Test-Path -LiteralPath $path) {
+    try { $current = ([IO.File]::ReadAllText($path).TrimStart([char]0xFEFF) | ConvertFrom-Json).installation_id }
+    catch { throw 'SCANNER_ENROLLMENT_INSTALLATION_ID_INVALID' }
+    if ($current -cne $InstallationId) { throw 'SCANNER_ENROLLMENT_INSTALLATION_ID_CHANGED' }
+    return
+  }
+  $temp = Join-Path $InstallPath ('installation-id-' + [guid]::NewGuid().ToString('N') + '.tmp')
+  try {
+    $identity = @{
+      schema = 'session-hub-scanner-installation/v1'
+      installation_id = $InstallationId
+      created_at = (Get-Date).ToUniversalTime().ToString('o')
+    } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($temp, $identity, [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($temp, $path)
+  } finally {
+    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+  }
+}
+
+function Wait-ScannerEnrollmentReady {
+  param([hashtable]$Cfg, [datetime]$StartedAfterUtc)
+
+  $path = Join-Path $Cfg.InstallRoot 'bridge-state.json'
+  $expected = @((Get-PlannedReaders -ReadersJson $Cfg.ReadersJson) | ForEach-Object { $_.reader_id })
+  $end = (Get-Date).ToUniversalTime().AddSeconds(60)
+  $failure = 'SCANNER_REGISTRATION_NOT_READY'
+  do {
+    try {
+      $state = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+      $started = ([datetime]$state.started_at).ToUniversalTime()
+      $updated = ([datetime]$state.updated_at).ToUniversalTime()
+    } catch { $state = $null }
+    if ($state -and $state.host_id -ceq $Cfg.HostId -and $started -ge $StartedAfterUtc.AddSeconds(-1) -and
+        ((Get-Date).ToUniversalTime() - $updated).TotalSeconds -le 15 -and
+        (Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue)) {
+      if ($state.registration_error -match '^SCANNER_(AUTH_(INVALID|NOT_CONFIGURED|SECRET_CONFIGURATION_INVALID)|HOST_ID_IN_USE|REGISTRATION_REJECTED)$') {
+        throw ([string]$state.registration_error)
+      }
+      if ($state.ws_ready) {
+        $open = @($state.readers | Where-Object { $_.state -eq 'open' })
+        $missing = @($expected | Where-Object { $_ -and $_ -cnotin $open.reader_id })
+        if ($open.Count -gt 0 -and $missing.Count -eq 0) {
+          Write-Host 'Registro confirmado.'
+          foreach ($reader in $open) { Write-Host ("{0}: {1}, abierto" -f $reader.reader_id, $reader.serial_port) }
+          return
+        }
+        $failure = 'SCANNER_READERS_NOT_OPEN'
+        foreach ($reader in @($state.readers)) {
+          if ($reader.failure_code -match '^(READER_ID_NO_UNIQUE_MATCH|SERIAL_PORT_OCCUPIED_OR_DENIED|SERIAL_PORT_OPEN_FAILED)$') {
+            $failure = [string]$reader.failure_code
+            break
+          }
+        }
+      }
+    }
+    Start-Sleep -Seconds 1
+  } while ((Get-Date).ToUniversalTime() -lt $end)
+  throw $failure
 }
 
 function Install-TrayStartupLauncher {
@@ -670,6 +859,7 @@ function Invoke-Runner {
   if ($Cfg.ContainsKey('TrayTaskName') -and $Cfg.TrayTaskName) { $argList += @('-TrayTaskName', $Cfg.TrayTaskName) }
 
   & $psExecutable @argList | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw "SCANNER_RUNNER_FAILED: $Mode ($LASTEXITCODE)" }
 }
 
 $config = Read-InstallerConfig -InputArgs $args `
@@ -762,6 +952,13 @@ if ($ArchiveLegacy -or $PlanOnly) {
 Merge-PreservedConfig -Cfg $config -InstallPath $config.InstallRoot
 Resolve-StationIdentity -Cfg $config
 Assert-ServerAddress -Cfg $config
+if ($script:PreservedEnrollmentHost -and $script:PreservedEnrollmentHost -cne $config.HostId) {
+  throw 'SCANNER_ENROLLMENT_HOST_CHANGED'
+}
+if ($AutoReaderUsbIds) {
+  if ($AutoReaderUsbIds -notmatch '^(?:[a-f0-9]{4}:[a-f0-9]{4})(?:,[a-f0-9]{4}:[a-f0-9]{4})*$') { throw 'SCANNER_AUTO_READER_USB_IDS_INVALID' }
+  $script:PreservedOptionalConfig.auto_reader_usb_ids = $AutoReaderUsbIds.ToLowerInvariant()
+}
 Write-Host "Puesto: $($config.HostId) (origen: $($config.HostIdSource)) | Nombre visible: $($config.DisplayName)"
 Invoke-InstallPreflight -Cfg $config
 
@@ -786,6 +983,11 @@ $payloadKind = Get-InstallerPayloadKind -Root $sourceRoot
 $packageVersion = Get-BridgePackageVersion -SourcePath $sourceRoot
 if ($inPlace -and $payloadKind -eq 'source') {
   throw 'Para reinstalar desde la carpeta activa se necesita un paquete con runtime incluido.'
+}
+
+$pendingEnrollment = $null
+if ($Enroll -and -not $script:PreservedOptionalConfig.enrollment_credential) {
+  $pendingEnrollment = Prepare-ScannerEnrollment -Cfg $config -SourceRoot $sourceRoot
 }
 
 if (Test-Path -LiteralPath $config.InstallRoot -PathType Container) {
@@ -878,6 +1080,11 @@ $cfgTask = @{
 
 $startupLauncher = $null
 
+if ($pendingEnrollment) {
+  Save-ScannerInstallationIdentity -InstallPath $config.InstallRoot -InstallationId $pendingEnrollment.installationId
+  $script:PreservedOptionalConfig.enrollment_credential = $pendingEnrollment.credential
+  $pendingEnrollment.credential = $null
+}
 Write-BridgeConfig -Cfg $config -InstallPath $config.InstallRoot -Version $packageVersion
 
 Invoke-Runner -Mode 'install-task' -RunnerPath $runner -Cfg $cfgTask
@@ -895,7 +1102,9 @@ if ((Normalize-Boolean -Value $config.InstallTray)) {
 
 $startTaskEnabled = Normalize-Boolean -Value $config.StartTask
 if ($startTaskEnabled) {
+  $startedAfterUtc = (Get-Date).ToUniversalTime()
   Invoke-Runner -Mode 'start-task' -RunnerPath $runner -Cfg @{ TaskName = $config.TaskName; Root = $config.InstallRoot }
+  if ($Enroll) { Wait-ScannerEnrollmentReady -Cfg $config -StartedAfterUtc $startedAfterUtc }
   Invoke-Runner -Mode 'status-task' -RunnerPath $runner -Cfg @{ TaskName = $config.TaskName; Root = $config.InstallRoot }
 }
 

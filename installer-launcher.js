@@ -153,6 +153,19 @@ function main() {
   }
   const baseUrl =
     args["base-url"] || args.baseurl || storedBaseUrl(installRoot) || "";
+  if (toBoolean(args.enroll, false)) {
+    const allowed = new Set(["enroll", "base-url", "install-root", "auto-reader-usb-ids"]);
+    if (!baseUrl || Object.keys(args).some((key) => !allowed.has(key))) {
+      console.error("--enroll requiere --base-url o una dirección guardada. También permite --install-root y --auto-reader-usb-ids.");
+      process.exit(1);
+    }
+    installArgs.splice(3, 0, "-STA");
+    installArgs.push("-Enroll");
+    addPowerShellArg(installArgs, "BaseUrl", baseUrl);
+    addPowerShellArg(installArgs, "InstallRoot", installRoot);
+    addPowerShellArg(installArgs, "AutoReaderUsbIds", args["auto-reader-usb-ids"]);
+    return startInstaller(pwsh, installArgs);
+  }
   // With --archive-legacy the migrator can take the address from the old
   // installation (it is not secret); the installer still fails clearly if it
   // cannot.
