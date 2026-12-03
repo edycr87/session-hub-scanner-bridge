@@ -30,6 +30,8 @@ test("the signed executable embeds a hashed payload manifest with an explicit HT
   assert.match(build, /\$launcherTemplate\.IndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);
   assert.match(build, /\$launcherTemplate\.LastIndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);
   assert.doesNotMatch(build, /\$launcherTemplate\.Split\(\$marker\)/);
+  assert.match(build, /\$utf8 = \[System\.Text\.UTF8Encoding\]::new\(\$false, \$true\)/);
+  assert.match(build, /\$launcherTemplate = \[IO\.File\]::ReadAllText\(\$launcher, \$utf8\)/);
   assert.match(build, /\$launcherTemplate\.Replace\(\$marker, \$manifestJson\)/);
   assert.ok(build.includes("$nodeVersion -notmatch '^v22\\.'"));
   assert.match(build, /--experimental-sea-config \$seaConfigPath/);

@@ -214,7 +214,8 @@ $launcher = Join-Path $source 'installer-launcher.js'
 
 $payloadManifest = Get-PayloadManifest -PayloadRoot $payload -Origin $deploymentOrigin
 $manifestJson = $payloadManifest | ConvertTo-Json -Depth 6 -Compress
-$launcherTemplate = Get-Content -LiteralPath $launcher -Raw
+$utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+$launcherTemplate = [IO.File]::ReadAllText($launcher, $utf8)
 $marker = '/*__SESSION_HUB_PAYLOAD_MANIFEST__*/ null'
 $markerFirst = $launcherTemplate.IndexOf($marker, [StringComparison]::Ordinal)
 $markerLast = $launcherTemplate.LastIndexOf($marker, [StringComparison]::Ordinal)
@@ -222,7 +223,7 @@ if ($markerFirst -lt 0 -or $markerFirst -ne $markerLast) {
   throw 'installer-launcher.js no contiene exactamente un marcador de manifiesto embebido.'
 }
 $embeddedLauncher = Join-Path $root 'installer-launcher.embedded.js'
-[IO.File]::WriteAllText($embeddedLauncher, $launcherTemplate.Replace($marker, $manifestJson), (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($embeddedLauncher, $launcherTemplate.Replace($marker, $manifestJson), $utf8)
 $seaBlob = Join-Path $root 'installer.sea.blob'
 $seaConfigPath = Join-Path $root 'installer.sea-config.json'
 $seaConfig = [ordered]@{
@@ -232,7 +233,7 @@ $seaConfig = [ordered]@{
   useCodeCache = $false
   execArgvExtension = 'none'
 }
-[IO.File]::WriteAllText($seaConfigPath, ($seaConfig | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($seaConfigPath, ($seaConfig | ConvertTo-Json -Compress), $utf8)
 
 Write-Host "Preparando blob SEA de Node.js $nodeVersion..."
 & $nodePath --experimental-sea-config $seaConfigPath
