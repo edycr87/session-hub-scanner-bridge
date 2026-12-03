@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('run','check','recover','install-task','start-task','stop-task','status-task','uninstall-task')]
+  [ValidateSet('run','check','recover','reconfigure-readers','install-task','start-task','stop-task','status-task','uninstall-task')]
   [string]$Mode = 'run',
   [string]$InstallRoot = 'C:\ProgramData\SessionHubScannerBridge',
   [string]$ConfigPath = '',
@@ -13,7 +13,8 @@ param(
   [int]$InstallDrainAttempts = 4,
   [int]$RollbackDrainAttempts = 6,
   [int]$DeferAlertAfter = 12,
-  [int]$FastRetryMinutes = 15
+  [int]$FastRetryMinutes = 15,
+  [string]$ReaderAssignments = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,6 +95,9 @@ $lockPath = Join-Path $resolvedInstallRoot 'update.lock'
 $installedVersionPath = Join-Path $resolvedInstallRoot 'installed-version.txt'
 $otaRoot = Join-Path $resolvedInstallRoot '.ota'
 $journalPath = Join-Path $otaRoot 'journal.json'
+$readerJournalPath = Join-Path $otaRoot 'readers-journal.json'
+$readerBackupPath = Join-Path $otaRoot 'readers-before.json'
+$readerStagePath = Join-Path $otaRoot 'readers-stage.json'
 $inventoryPath = Join-Path $otaRoot 'installed-inventory.json'
 $blockedPath = Join-Path $otaRoot 'blocked-versions.json'
 $lastCheckPath = Join-Path $otaRoot 'last-check.json'
@@ -187,7 +191,7 @@ function Read-BridgeConfig {
   try {
     return Get-Content -Path $resolvedConfigPath -Raw | ConvertFrom-Json
   } catch {
-    Trace-Update "Config read failed: $($_.Exception.Message)"
+    Trace-Update 'CONFIG_READ_FAILED'
     return $null
   }
 }
@@ -1080,17 +1084,146 @@ function Invoke-UpdateCheck {
   Apply-UpdateFromManifest -Entry $entry -BaseManifestUrl $ManifestUrl -ChannelName $Channel -InstalledVersion $installedVersion -Config $config
 }
 
+function Wait-ReaderReconfiguration {
+  param([DateTime]$StartedAfter, $Readers)
+
+  $deadline = (Get-Date).ToUniversalTime().AddSeconds($HealthTimeoutSeconds)
+  $status = 'BRIDGE_START_UNVERIFIED'
+  do {
+    $state = Get-BridgeState
+    $started = if ($state) { ConvertTo-UtcDate $state.started_at } else { $null }
+    if ($started -and $started -ge $StartedAfter.AddSeconds(-1) -and (Test-StateFresh -State $state) -and
+        (Test-ProcessAlive -ProcessId ([int]$state.pid))) {
+      $status = 'SCANNER_REGISTRATION_NOT_READY'
+      if ($state.registration_error -match '^SCANNER_(AUTH_(INVALID|NOT_CONFIGURED|SECRET_CONFIGURATION_INVALID)|HOST_ID_IN_USE|REGISTRATION_REJECTED)$') {
+        throw ([string]$state.registration_error)
+      }
+      if ($state.ws_ready) {
+        $status = 'READERS_NOT_OPEN'
+        $openCount = 0
+        foreach ($reader in $Readers) {
+          $live = @($state.readers | Where-Object { $_.reader_id -ceq $reader.reader_id -and $_.serial_port -ieq $reader.serial_port })
+          if ($live.Count -eq 1 -and $live[0].state -eq 'open') { $openCount++ }
+          elseif ($live.Count -eq 1 -and $live[0].failure_code -match '^(READER_ID_NO_UNIQUE_MATCH|SERIAL_PORT_OCCUPIED_OR_DENIED|SERIAL_PORT_OPEN_FAILED)$') {
+            $status = [string]$live[0].failure_code
+          }
+        }
+        if ($openCount -eq $Readers.Count) { return $true }
+      }
+    }
+    Start-Sleep -Seconds 1
+  } while ((Get-Date).ToUniversalTime() -lt $deadline)
+  throw $status
+}
+
+function Resume-PendingReaderReconfiguration {
+  if (-not (Test-Path -LiteralPath $readerJournalPath)) { return $false }
+  if ($ConfigPath) { throw 'READER_RECONFIGURATION_CONFIG_OVERRIDE_RESERVED' }
+  $journal = Read-JsonFile -Path $readerJournalPath
+  if (-not $journal -or $journal.before_sha256 -notmatch '^[a-f0-9]{64}$' -or $journal.candidate_sha256 -notmatch '^[a-f0-9]{64}$') {
+    throw 'READER_RECONFIGURATION_JOURNAL_INVALID'
+  }
+  $currentHash = Get-FileSha256 -Path $resolvedConfigPath
+  if ($currentHash -ne $journal.before_sha256 -and $currentHash -ne $journal.candidate_sha256) {
+    throw 'READER_RECONFIGURATION_CONFIG_CHANGED'
+  }
+  try {
+    if ($currentHash -ne $journal.before_sha256) {
+      if ((Get-FileSha256 -Path $readerBackupPath) -ne $journal.before_sha256) { throw 'READER_RECONFIGURATION_BACKUP_INVALID' }
+      Set-BridgeTaskEnabled -Enabled $false
+      if (-not (Wait-BridgeDrainWithBackoff -Attempts 1 -Why 'reader-config-rollback')) {
+        return $true
+      }
+      if (@(Get-RunningBridgeProcessIds).Count -ne 0) { return $true }
+      if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $journal.candidate_sha256) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
+      Copy-Item -LiteralPath $readerBackupPath -Destination $readerStagePath -Force
+      [IO.File]::Replace($readerStagePath, $resolvedConfigPath, $null)
+    }
+    if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $journal.before_sha256) { throw 'READER_RECONFIGURATION_RESTORE_MISMATCH' }
+    Set-BridgeTaskEnabled -Enabled $true
+    $restartAt = (Get-Date).ToUniversalTime()
+    if (@(Get-RunningBridgeProcessIds).Count -eq 0) {
+      Start-BridgeIfStopped
+      $health = Wait-BridgeHealthy -ExpectedVersion (Get-InstalledVersion) -StartedAfterUtc $restartAt -BaselineOpenReaders @($journal.baseline_open_readers) -TimeoutSeconds $HealthTimeoutSeconds
+      if (-not $health.ok) { throw 'READER_RECONFIGURATION_OLD_HEALTH_UNVERIFIED' }
+    }
+    Remove-Item -LiteralPath $readerJournalPath -Force
+    Remove-Item -LiteralPath $readerBackupPath, $readerStagePath -Force -ErrorAction SilentlyContinue
+    return $false
+  } finally {
+    Set-BridgeTaskEnabled -Enabled $true
+    Start-BridgeIfStopped
+  }
+}
+
+function Invoke-ReaderReconfiguration {
+  if ($ConfigPath -or [string]::IsNullOrWhiteSpace($ReaderAssignments) -or $ReaderAssignments.Length -gt 65536) {
+    throw 'READER_ASSIGNMENTS_INVALID'
+  }
+  $node = Join-Path $resolvedInstallRoot 'node.exe'
+  $helper = Join-Path $resolvedInstallRoot 'scanner-reader-identity.js'
+  if (-not (Test-Path -LiteralPath $node -PathType Leaf) -or -not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'READER_RECONFIGURATION_REQUIRES_CURRENT_INSTALLATION' }
+  $task = @(Get-ScheduledTask -TaskName (Get-BridgeTaskName) -ErrorAction SilentlyContinue)
+  if ($task.Count -ne 1 -or $task[0].State -eq 'Disabled' -or $task[0].Actions.Arguments -match '(?i)(?:^|\s)-ReadersJson(?:\s|$)') { throw 'READER_RECONFIGURATION_TASK_INVALID' }
+  if (@(Get-RunningBridgeProcessIds).Count -gt 1) { throw 'READER_RECONFIGURATION_DUPLICATE_BRIDGE' }
+  $before = Get-FileSha256 -Path $resolvedConfigPath
+  Remove-Item -LiteralPath $readerStagePath -Force -ErrorAction SilentlyContinue
+  Copy-Item -LiteralPath $resolvedConfigPath -Destination $readerBackupPath -Force
+  if ((Get-FileSha256 -Path $readerBackupPath) -ne $before) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
+  $report = $ReaderAssignments | & $node $helper '--stage' $readerBackupPath $readerStagePath | Out-String
+  $planExitCode = $LASTEXITCODE
+  try { $result = $report | ConvertFrom-Json } catch { $result = $null }
+  if ($planExitCode -ne 0 -or -not $result.readers) {
+    Remove-Item -LiteralPath $readerBackupPath, $readerStagePath -Force -ErrorAction SilentlyContinue
+    if ($result.error -match '^(READER_[A-Z_]+(?::[A-Za-z0-9_-]{1,64})?|SERIAL_INVENTORY_UNAVAILABLE)$') { throw ([string]$result.error) }
+    throw 'READER_ASSIGNMENTS_INVALID'
+  }
+  $snapshot = Get-BridgeState
+  $baselineOpen = if (Test-StateFresh -State $snapshot) { @(Get-OpenReaderIds -State $snapshot) } else { @() }
+  $candidate = Get-FileSha256 -Path $readerStagePath
+  Write-JsonDurable -Path $readerJournalPath -Value @{ before_sha256 = $before; candidate_sha256 = $candidate; baseline_open_readers = $baselineOpen }
+  try {
+    Set-BridgeTaskEnabled -Enabled $false
+    if (-not (Wait-BridgeDrainWithBackoff -Attempts 1 -Why 'reader-config')) { throw 'READER_RECONFIGURATION_WAITING_FOR_ACKS' }
+    if (@(Get-RunningBridgeProcessIds).Count -ne 0) { throw 'READER_RECONFIGURATION_BRIDGE_RESTARTED' }
+    if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $before) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
+    [IO.File]::Replace($readerStagePath, $resolvedConfigPath, $null)
+    Set-BridgeTaskEnabled -Enabled $true
+    $startAt = (Get-Date).ToUniversalTime()
+    Start-BridgeIfStopped
+    [void](Wait-ReaderReconfiguration -StartedAfter $startAt -Readers @($result.readers))
+    if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $candidate) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
+    Remove-Item -LiteralPath $readerJournalPath -Force
+    Remove-Item -LiteralPath $readerBackupPath -Force -ErrorAction SilentlyContinue
+    Write-Host 'Registro confirmado.'
+    foreach ($reader in @($result.readers)) { Write-Host ("{0}: {1}, abierto" -f $reader.reader_id, $reader.serial_port) }
+  } catch {
+    $cause = $_
+    if (Resume-PendingReaderReconfiguration) { Write-Warning 'Reversa pendiente mientras se confirman escaneos. El agente sigue activo.' }
+    throw $cause
+  } finally {
+    Set-BridgeTaskEnabled -Enabled $true
+    Start-BridgeIfStopped
+  }
+}
+
 function Invoke-WithUpdateLock {
-  param([scriptblock]$Body)
+  param([scriptblock]$Body, [switch]$RequireAvailable)
   Initialize-OtaRoot
   $lock = Enter-UpdateLock
   if (-not $lock) {
+    if ($RequireAvailable) { throw 'READER_RECONFIGURATION_LOCK_BUSY' }
     Trace-Update 'Another updater run holds the lock; exiting.'
     return
   }
   try {
     if (Resume-PendingUpdate) {
+      if ($RequireAvailable) { throw 'READER_RECONFIGURATION_OTA_RECOVERY_PENDING' }
       Trace-Update 'Rollback still deferred; no new update is checked in this run.'
+      return
+    }
+    if (Resume-PendingReaderReconfiguration) {
+      if ($RequireAvailable) { throw 'READER_RECONFIGURATION_ROLLBACK_PENDING' }
       return
     }
     & $Body
@@ -1202,6 +1335,9 @@ switch ($Mode) {
   }
   'recover' {
     Invoke-WithUpdateLock { }
+  }
+  'reconfigure-readers' {
+    Invoke-WithUpdateLock { Invoke-ReaderReconfiguration } -RequireAvailable
   }
   'install-task' {
     Ensure-UpdaterTask

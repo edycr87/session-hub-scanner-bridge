@@ -101,6 +101,15 @@ function storedBaseUrl(installRoot) {
   }
 }
 
+function startInstaller(pwsh, installArgs) {
+  const result = spawnSync(pwsh, installArgs, { stdio: "inherit" });
+  if (result.error) {
+    console.error(result.error.message);
+    process.exit(1);
+  }
+  process.exit(result.status ?? 1);
+}
+
 function main() {
   const installerScript = resolveInstallerScript();
   if (!installerScript) {
@@ -131,6 +140,17 @@ function main() {
     args["install-root"] ||
     args.installroot ||
     `${process.env.ProgramData || ""}\\SessionHubScannerBridge`;
+  if (toBoolean(args["reconfigure-readers"], false)) {
+    const allowed = new Set(["reconfigure-readers", "readers-json", "install-root"]);
+    if (!args["readers-json"] || Object.keys(args).some((key) => !allowed.has(key))) {
+      console.error("--reconfigure-readers sólo acepta --readers-json y --install-root.");
+      process.exit(1);
+    }
+    installArgs.push("-ReconfigureReaders");
+    addPowerShellArg(installArgs, "ReadersJson", args["readers-json"]);
+    addPowerShellArg(installArgs, "InstallRoot", installRoot);
+    return startInstaller(pwsh, installArgs);
+  }
   const baseUrl =
     args["base-url"] || args.baseurl || storedBaseUrl(installRoot) || "";
   // With --archive-legacy the migrator can take the address from the old
@@ -272,12 +292,7 @@ function main() {
   if (archiveLegacy) installArgs.push("-ArchiveLegacy");
   if (planOnly) installArgs.push("-PlanOnly");
 
-  const result = spawnSync(pwsh, installArgs, { stdio: "inherit" });
-  if (result.error) {
-    console.error(result.error.message);
-    process.exit(1);
-  }
-  process.exit(result.status || 0);
+  startInstaller(pwsh, installArgs);
 }
 
 main();

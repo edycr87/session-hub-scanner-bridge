@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
-const { readSerialIdentity, serialPath: getPath } = require("./scanner-reader-identity");
+const { matchSerialIdentity, readSerialIdentity, serialPath: getPath } = require("./scanner-reader-identity");
 
 function log(label, payload) {
   console.log(
@@ -643,6 +643,7 @@ function partialInput() {
 function pendingTotal() {
   return queue.length + (inFlight ? 1 : 0);
 }
+let lastRegistrationError = null;
 function writeState(extra) {
   if (!cfg.stateFile) return;
   const snapshot = {
@@ -656,6 +657,7 @@ function writeState(extra) {
     started_at: new Date(startedAtMs).toISOString(),
     updated_at: new Date().toISOString(),
     ws_ready: ready,
+    registration_error: lastRegistrationError,
     registered_once: registeredOnce,
     queue_length: queue.length,
     in_flight: Boolean(inFlight),
@@ -790,6 +792,7 @@ function states(withCandidates) {
       serial_port: reader.activePath || reader.serial_port || null,
       state: reader.state,
     };
+    if (reader.failureCode) out.failure_code = reader.failureCode;
     if (reader.mode !== "auto") return out;
     const device = reader.activeUsb || reader.pin || reader.identity || null;
     out.mode = "auto";
@@ -1022,12 +1025,7 @@ async function choose(reader, ports) {
     }
     return usable.find((item) => /^COM/i.test(item.path)) || usable[0] || null;
   }
-  const matches = usable.filter(
-    (item) =>
-      (!reader.serial_port || same(item.path, reader.serial_port)) &&
-      (!reader.scanner_device_id || item.aliases.some((id) => same(id, reader.scanner_device_id))),
-  );
-  return matches.length === 1 ? matches[0] : null;
+  return matchSerialIdentity(usable, reader);
 }
 function scheduleReader(reader, reason) {
   if (stopped || reader.retry) return;
@@ -1056,6 +1054,7 @@ function attachPort(reader, port, portPath, device, usbInfo) {
   reader.state = "open";
   reader.attempts = 0;
   reader.lastFailure = null;
+  reader.failureCode = null;
   markState();
   port.on("data", (chunk) => {
     if (reader.port !== port) return;
@@ -1134,6 +1133,13 @@ function closeReaderPort(reader, reason) {
     } catch (_) {}
   }
 }
+function serialFailureCode(error) {
+  if (error.code === "READER_ID_NO_UNIQUE_MATCH") return error.code;
+  if (/^(EBUSY|EACCES)$/i.test(error.code || "") || /access (?:is )?denied|resource busy|port .*in use/i.test(error.message || "")) {
+    return "SERIAL_PORT_OCCUPIED_OR_DENIED";
+  }
+  return "SERIAL_PORT_OPEN_FAILED";
+}
 async function startReader(reader) {
   if (stopped || reader.port || reader.connecting) return;
   if (reader.mode === "auto") return startAuto(reader);
@@ -1152,14 +1158,12 @@ async function startReader(reader) {
         return { path, device };
       }),
     });
-    if (!selected)
-      throw new Error(
-        "configured reader was not found; refusing a different device",
-      );
+    if (!selected) throw Object.assign(new Error("configured reader was not found; refusing a different device"), { code: "READER_ID_NO_UNIQUE_MATCH" });
     const port = await openPort(mod, selected.path, reader.serial_baud_rate);
     attachPort(reader, port, selected.path, selected.device, null);
   } catch (error) {
     reader.state = "failed";
+    reader.failureCode = serialFailureCode(error);
     reader.attempts += 1;
     markState();
     log("bridge.error", {
@@ -1607,6 +1611,8 @@ function connect() {
         : message;
     if (event === "scanner.registered" && payload.ok === false) {
       const code = String(payload.error_code || payload.code || "");
+      lastRegistrationError = ["SCANNER_AUTH_INVALID", "SCANNER_AUTH_NOT_CONFIGURED", "SCANNER_AUTH_SECRET_CONFIGURATION_INVALID", "SCANNER_HOST_ID_IN_USE"].includes(code) ? code : "SCANNER_REGISTRATION_REJECTED";
+      markState();
       if (code === "SCANNER_HOST_ID_IN_USE")
         enterHostState("host_conflict", "host.conflict", {
           error_code: code,
@@ -1622,6 +1628,7 @@ function connect() {
     } else if (event === "scanner.registered") {
       applyBinding(readBinding(payload), event);
       ready = true;
+      lastRegistrationError = null;
       registeredOnce = true;
       markState();
       log("bridge.status", {

@@ -32,7 +32,8 @@
   # this package cannot verify. See migrate-legacy-session-hub-scanner.ps1.
   [switch]$ArchiveLegacy,
   # Print what -ArchiveLegacy would do and stop. Changes nothing.
-  [switch]$PlanOnly
+  [switch]$PlanOnly,
+  [switch]$ReconfigureReaders
 )
 $ErrorActionPreference = 'Stop'
 
@@ -53,6 +54,16 @@ function Assert-Administrator {
   }
 }
 Assert-Administrator
+
+if ($ReconfigureReaders) {
+  $allowed = @('ReconfigureReaders', 'ReadersJson', 'InstallRoot')
+  if ($args.Count -or @($PSBoundParameters.Keys | Where-Object { $allowed -notcontains $_ }).Count) {
+    throw 'ReconfigureReaders solo acepta ReadersJson e InstallRoot.'
+  }
+  $updater = Join-Path $PSScriptRoot 'update-session-hub-scanner.ps1'
+  & $updater -Mode 'reconfigure-readers' -InstallRoot $InstallRoot -ReaderAssignments $ReadersJson
+  exit 0
+}
 
 function Normalize-ArgKey {
   param(

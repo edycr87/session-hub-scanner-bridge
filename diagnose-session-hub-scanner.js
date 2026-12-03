@@ -139,6 +139,8 @@ const TASK_ARG_TO_KEY = {
 // Identification only (sha256 of bridge.js, raw and LF-normalized are both
 // checked). Unknown hashes are reported, never guessed.
 const KNOWN_BRIDGE_SOURCES = {
+  "ace682c5dee099e046b529e23046b82f591a337c203a93df81585ce8a1438de7":
+    "session-hub-scanner-bridge 1.3.1 edcre-1044 Source with reader reconfiguration health",
   "30fa56833de491e5e56ab7171c8293b43e9cc57b3e4e1fff991d0d82893c9901":
     "session-hub-scanner-bridge 1.3.1 edcre-1044 Source with shared serial reader identity",
   "5e8ebf52eeafe3987d959c7ac7b92eba77ff71f143eca6ff437fbed222f4880a":

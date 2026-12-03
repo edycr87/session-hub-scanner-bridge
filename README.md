@@ -335,6 +335,14 @@ El bridge sólo consume ACKs cuyo `scan_id` coincide exactamente. Un ACK sin ID 
 
 La configuración legacy de un lector con `-SerialPort`/`-ReaderDeviceId` sigue funcionando. Con `ReadersJson`, las fuentes configuradas nunca caen a stdin ni seleccionan un COM diferente.
 
+Para reconfigurar los lectores de una instalación actual, identificá los dispositivos con `discover-session-hub-readers.ps1` y ejecutá desde el paquete con permisos de administrador:
+
+```powershell
+.\install-session-hub-scanner.ps1 -ReconfigureReaders -ReadersJson $readers
+```
+
+El ejecutable ofrece `--reconfigure-readers --readers-json`. Conservá cada `reader_id` para mantener sus vinculaciones. El instalador comprueba que cada selección identifica un puerto distinto, espera los ACK pendientes y reemplaza sólo la asignación de lectores. Declara éxito cuando la conexión registra y los puertos seleccionados abren. Si la comprobación falla, restaura la configuración anterior cuando el agente termina de confirmar sus lecturas pendientes.
+
 ### Límite actual de cierre E2E
 
 Este paquete produce IDs estables y atribución por lector, pero no demuestra idempotencia durable del carrito por sí solo. El cierre E2E requiere que el backend persista y deduplique por `(mobile_session_id, scan_id)`; `reader_id` es auditoría y nunca una partición de dedupe. Hasta que ese consumidor esté aplicado y probado en DEV, dos lectores representan una superficie bridge/transport validada, no una garantía de no doble suma del carrito. HID que no aparece como COM continúa como modo físico pendiente de descubrimiento y adaptador real.
