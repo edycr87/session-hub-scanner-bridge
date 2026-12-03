@@ -260,6 +260,74 @@ function Get-InstallerPayloadKind {
   throw "No se encontró runtime instalable en $Root"
 }
 
+# Resolve junctions, mapped drives and short names without touching package files.
+function Get-InstallerDirectoryIdentity {
+  param([string]$Path)
+
+  if (-not ('ScannerInstaller.DirectoryIdentity' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace ScannerInstaller {
+    public sealed class DirectoryIdentity {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInfo {
+            public uint attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME created, accessed, written;
+            public uint volume, sizeHigh, sizeLow, links, indexHigh, indexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+            IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path,
+            uint capacity, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfo info);
+
+        public string FinalPath { get; private set; }
+        public string FileId { get; private set; }
+
+        public static DirectoryIdentity Read(string path) {
+            using (var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var finalPath = new StringBuilder(32768);
+                uint length = GetFinalPathNameByHandleW(handle, finalPath, (uint)finalPath.Capacity, 0);
+                if (length == 0 || length >= finalPath.Capacity) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                FileInfo info;
+                if (!GetFileInformationByHandle(handle, out info)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                return new DirectoryIdentity {
+                    FinalPath = finalPath.ToString().TrimEnd('\\'),
+                    FileId = info.indexHigh == 0 && info.indexLow == 0 ? null :
+                        String.Format("{0:X8}:{1:X8}{2:X8}", info.volume, info.indexHigh, info.indexLow)
+                };
+            }
+        }
+    }
+}
+'@
+  }
+  return [ScannerInstaller.DirectoryIdentity]::Read($Path)
+}
+
+function Test-SameInstallerDirectory {
+  param($First, $Second)
+
+  return [string]::Equals($First.FinalPath, $Second.FinalPath, [StringComparison]::OrdinalIgnoreCase) -or
+    ($First.FileId -and $First.FileId -eq $Second.FileId)
+}
+
 # The station name is the hostname of the PC. Same rules as bridge.js
 # (normalizeHostId): lower case, no accents, [a-z0-9-], repeated '-' collapsed,
 # no '-' at the ends, at most 40 characters.
@@ -669,13 +737,20 @@ Invoke-InstallPreflight -Cfg $config
 
 $sourceRoot = (Get-Item -LiteralPath $PSScriptRoot).FullName.TrimEnd('\', '/')
 $config.InstallRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($config.InstallRoot))
-$installPath = $config.InstallRoot.TrimEnd('\', '/')
-$inPlace = [string]::Equals($sourceRoot, $installPath, [StringComparison]::OrdinalIgnoreCase)
-if ($installPath.StartsWith($sourceRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-  throw 'El destino no puede quedar dentro de la carpeta del paquete.'
-}
 if (Test-Path -LiteralPath $config.InstallRoot -PathType Leaf) {
   throw 'La ruta de instalación debe ser una carpeta.'
+}
+$sourceIdentity = Get-InstallerDirectoryIdentity -Path $sourceRoot
+$destinationExists = Test-Path -LiteralPath $config.InstallRoot -PathType Container
+$inPlace = $destinationExists -and (Test-SameInstallerDirectory $sourceIdentity (Get-InstallerDirectoryIdentity -Path $config.InstallRoot))
+if (-not $inPlace) {
+  $parent = [IO.DirectoryInfo]::new($config.InstallRoot).Parent
+  while ($parent) {
+    if ($parent.Exists -and (Test-SameInstallerDirectory $sourceIdentity (Get-InstallerDirectoryIdentity -Path $parent.FullName))) {
+      throw 'El destino no puede quedar dentro de la carpeta del paquete.'
+    }
+    $parent = $parent.Parent
+  }
 }
 $payloadKind = Get-InstallerPayloadKind -Root $sourceRoot
 $packageVersion = Get-BridgePackageVersion -SourcePath $sourceRoot

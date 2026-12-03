@@ -79,15 +79,19 @@ $body = Get-Content -LiteralPath $env:SCANNER_INSTALLER_TEST_SOURCE -Raw
 $start = $body.IndexOf('$sourceRoot = (Get-Item -LiteralPath $PSScriptRoot)')
 $end = $body.IndexOf('# Only an explicit name or COM pin', $start)
 if ($start -lt 0 -or $end -lt 0) { throw 'Installer staging block not found.' }
-$stage = [scriptblock]::Create('$PSScriptRoot = $root' + [Environment]::NewLine + $body.Substring($start, $end - $start))
+$stage = [scriptblock]::Create('$PSScriptRoot = $source' + [Environment]::NewLine + $body.Substring($start, $end - $start))
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$kind = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-InstallerPayloadKind' }, $true)
-$version = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-BridgePackageVersion' }, $true)
-. ([scriptblock]::Create($kind.Extent.Text))
-. ([scriptblock]::Create($version.Extent.Text))
-$root = $PSScriptRoot
+foreach ($name in @('Get-InstallerPayloadKind', 'Get-BridgePackageVersion', 'Get-InstallerDirectoryIdentity', 'Test-SameInstallerDirectory')) {
+  $function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+  . ([scriptblock]::Create($function.Extent.Text))
+}
+$root = Join-Path $PSScriptRoot 'installed bridge'
+New-Item -ItemType Directory -Path $root | Out-Null
+$aliasPath = Join-Path $PSScriptRoot 'junction to installed bridge'
+New-Item -ItemType Junction -Path $aliasPath -Target $root | Out-Null
+$source = $root
 $runner = Join-Path $root 'run-session-hub-bridge.ps1'
 $config = @{ InstallRoot = ($root + '\.\'); TaskName = 'bridge'; TrayTaskName = 'tray' }
 $script:stopped = 0
@@ -98,6 +102,16 @@ foreach ($file in @('node.exe', 'bridge.js')) { New-Item -ItemType File -Path (J
 New-Item -ItemType Directory -Path (Join-Path $root 'node_modules') | Out-Null
 & $stage
 if ($script:stopped -ne 2) { throw 'Valid in-place reinstall did not reach the service reconfiguration.' }
+$source = $aliasPath
+$script:stopped = 0
+& $stage
+if ($script:stopped -ne 2) { throw 'Reinstall via junction did not resolve to the active directory.' }
+$config.InstallRoot = Join-Path $root 'nested destination'
+$nested = $false
+$script:stopped = 0
+try { & $stage } catch { $nested = $_.Exception.Message -match 'dentro de la carpeta' }
+if (-not $nested -or $script:stopped -ne 0) { throw 'Destination inside a junction to the source was not rejected.' }
+$config.InstallRoot = $root
 Remove-Item -LiteralPath (Join-Path $root 'node.exe')
 $script:stopped = 0
 $invalid = $false
