@@ -702,6 +702,21 @@ if ($ArchiveLegacy -or $PlanOnly) {
   if (-not (Test-Path -LiteralPath $migrator)) {
     throw 'Falta migrate-legacy-session-hub-scanner.ps1 en el paquete; no se migra (falla cerrado).'
   }
+  if ($ArchiveLegacy -and -not $PlanOnly) {
+    [void](Get-InstallerPayloadKind -Root $PSScriptRoot)
+    if (Test-Path -LiteralPath $config.InstallRoot -PathType Container) {
+      $archiveTarget = Get-InstallerDirectoryIdentity -Path (Get-Item -LiteralPath $config.InstallRoot).FullName
+      $packageDirectory = Get-InstallerDirectoryIdentity -Path $PSScriptRoot
+      if ($packageDirectory.FinalPath.StartsWith($archiveTarget.FinalPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Para archivar la instalación anterior, ejecute el instalador desde una carpeta independiente.'
+      }
+      for ($directory = [IO.DirectoryInfo]::new($PSScriptRoot); $directory; $directory = $directory.Parent) {
+        if (Test-SameInstallerDirectory $archiveTarget (Get-InstallerDirectoryIdentity -Path $directory.FullName)) {
+          throw 'Para archivar la instalación anterior, ejecute el instalador desde una carpeta independiente.'
+        }
+      }
+    }
+  }
   $explicitName = if (-not [string]::IsNullOrWhiteSpace($config.KeepHostId)) { $config.KeepHostId } else { [string]$config.HostId }
   $migrationArgs = @{
     InstallRoot = $config.InstallRoot

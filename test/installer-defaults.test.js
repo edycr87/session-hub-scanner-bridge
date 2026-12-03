@@ -324,7 +324,7 @@ test("installer stops first, before reading anything, when it is not Administrat
 
 test("the Resolve-Path errors are gone: both stops carry -Root and run only when the folder exists", () => {
   const stopAt = installer.indexOf("Invoke-Runner -Mode 'stop-tray-task'");
-  const guard = installer.lastIndexOf("if (Test-Path -LiteralPath $config.InstallRoot) {", stopAt);
+  const guard = installer.lastIndexOf("if (Test-Path -LiteralPath $config.InstallRoot -PathType Container) {", stopAt);
   assert.ok(guard > 0 && guard < stopAt, "stop-tray-task must be inside the Test-Path guard");
   const block = installer.slice(guard, installer.indexOf("try {\n  $runningInstalled"));
   assert.match(block, /stop-tray-task[\s\S]*TrayTaskName = \$config\.TrayTaskName\s+Root = \$config\.InstallRoot/);
@@ -337,7 +337,10 @@ test("installer has -ArchiveLegacy and -PlanOnly and runs the migrator before Me
   assert.match(installer, /\[switch\]\$ArchiveLegacy/);
   assert.match(installer, /\[switch\]\$PlanOnly/);
   const migrateAt = installer.indexOf("& $migrator @migrationArgs");
+  const archiveAt = installer.indexOf("if ($ArchiveLegacy -and -not $PlanOnly)");
   assert.ok(migrateAt > 0);
+  assert.ok(archiveAt > 0 && archiveAt < migrateAt);
+  assert.match(installer.slice(archiveAt, migrateAt), /Get-InstallerPayloadKind[\s\S]*Test-SameInstallerDirectory/);
   assert.ok(migrateAt < installer.indexOf("Merge-PreservedConfig -Cfg $config -InstallPath"));
   assert.ok(migrateAt < installer.indexOf("Invoke-InstallPreflight -Cfg $config\n"));
   assert.match(installer, /if \(\$ArchiveLegacy -or \$PlanOnly\)/, "without the flags nothing changes");
