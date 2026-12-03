@@ -44,6 +44,7 @@ try {
   $items = @(
     'bridge.js',
     'scanner-reader-identity.js',
+    'scanner-enrollment-client.js',
     'README.md',
     'package.json',
     'package-lock.json',

@@ -5,6 +5,7 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const { matchSerialIdentity, readSerialIdentity, serialPath: getPath } = require("./scanner-reader-identity");
+const { enrollmentOrigin, scannerRegistrationCredentials } = require("./scanner-enrollment-client");
 
 function log(label, payload) {
   console.log(
@@ -430,6 +431,7 @@ const cfg = {
     process.env.SESSION_HUB_SCANNER_SHARED_SECRET,
     process.env.SESSION_HUB_SCANNER_BRIDGE_SHARED_SECRET,
   ),
+  enrollmentCredential: process.env.SESSION_HUB_SCANNER_ENROLLMENT_CREDENTIAL,
   symbology: first(
     raw.symbology,
     process.env.SESSION_HUB_SCANNER_DEFAULT_SYMBOLOGY,
@@ -516,6 +518,8 @@ cfg.uiDir =
   first(raw["ui-dir"], process.env.SESSION_HUB_SCANNER_UI_DIR) ||
   siblingOfState("ui");
 cfg.installationId = loadInstallationId(cfg.installationFile);
+if (cfg.enrollmentCredential) enrollmentOrigin(cfg.baseUrl);
+const registrationCredentials = scannerRegistrationCredentials(cfg);
 const endpoint = wsUrl(cfg.baseUrl);
 function newAutoReader(item, identity) {
   return {
@@ -840,7 +844,7 @@ function register() {
       readers: states(),
     },
     ...(cfg.symbology ? { symbology: cfg.symbology } : {}),
-    ...(cfg.sharedSecret ? { shared_secret: cfg.sharedSecret } : {}),
+    ...registrationCredentials,
   });
 }
 function clearAck(scan) {

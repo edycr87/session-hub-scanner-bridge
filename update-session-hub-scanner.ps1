@@ -59,6 +59,7 @@ $ProtectedNames = @(
 $RequiredPackageFiles = @(
   'bridge.js',
   'scanner-reader-identity.js',
+  'scanner-enrollment-client.js',
   'node.exe',
   'package.json',
   'package-version.txt',
@@ -71,6 +72,7 @@ $RequiredPackageFiles = @(
 $LegacyManagedNames = @(
   'bridge.js',
   'scanner-reader-identity.js',
+  'scanner-enrollment-client.js',
   'README.md',
   'package.json',
   'package-lock.json',
@@ -135,7 +137,8 @@ function Write-DurableText {
     $stream.Dispose()
   }
   if (Test-Path -LiteralPath $Path) {
-    [System.IO.File]::Replace($tmp, $Path, $null)
+    # Windows PowerShell binds $null to an empty string for this .NET overload.
+    [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
   } else {
     [System.IO.File]::Move($tmp, $Path)
   }
@@ -1148,7 +1151,7 @@ function Resume-PendingReaderReconfiguration {
       if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $journal.candidate_sha256) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
       if (Test-Path -LiteralPath $readerStagePath) { Remove-Item -LiteralPath $readerStagePath -Force }
       [IO.File]::WriteAllBytes($readerStagePath, [IO.File]::ReadAllBytes($readerBackupPath))
-      [IO.File]::Replace($readerStagePath, $resolvedConfigPath, $null)
+      [IO.File]::Replace($readerStagePath, $resolvedConfigPath, [NullString]::Value)
     }
     if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $journal.before_sha256) { throw 'READER_RECONFIGURATION_RESTORE_MISMATCH' }
     Set-BridgeTaskEnabled -Enabled $true
@@ -1200,7 +1203,7 @@ function Invoke-ReaderReconfiguration {
     if (-not (Wait-BridgeDrainWithBackoff -Attempts 1 -Why 'reader-config')) { throw 'READER_RECONFIGURATION_WAITING_FOR_ACKS' }
     if (@(Get-RunningBridgeProcessIds).Count -ne 0) { throw 'READER_RECONFIGURATION_BRIDGE_RESTARTED' }
     if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $before) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
-    [IO.File]::Replace($readerStagePath, $resolvedConfigPath, $null)
+    [IO.File]::Replace($readerStagePath, $resolvedConfigPath, [NullString]::Value)
     Set-BridgeTaskEnabled -Enabled $true
     $startAt = (Get-Date).ToUniversalTime()
     Start-BridgeIfStopped

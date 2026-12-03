@@ -98,7 +98,7 @@ $script:stopped = 0
 function Invoke-Runner { param($Mode, $RunnerPath, $Cfg) $script:stopped++ }
 function Get-CimInstance { param($ClassName) }
 function Copy-Item { throw 'Copying onto the installed package would fail.' }
-foreach ($file in @('node.exe', 'bridge.js', 'scanner-reader-identity.js')) { New-Item -ItemType File -Path (Join-Path $root $file) | Out-Null }
+foreach ($file in @('node.exe', 'bridge.js', 'scanner-reader-identity.js', 'scanner-enrollment-client.js')) { New-Item -ItemType File -Path (Join-Path $root $file) | Out-Null }
 New-Item -ItemType Directory -Path (Join-Path $root 'node_modules') | Out-Null
 & $stage
 if ($script:stopped -ne 2) { throw 'Valid in-place reinstall did not reach the service reconfiguration.' }

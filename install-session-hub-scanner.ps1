@@ -255,7 +255,8 @@ function Get-InstallerPayloadKind {
   param([string]$Root)
 
   $hasBridge = (Test-Path -LiteralPath (Join-Path $Root 'bridge.js') -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $Root 'scanner-reader-identity.js') -PathType Leaf)
+    (Test-Path -LiteralPath (Join-Path $Root 'scanner-reader-identity.js') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $Root 'scanner-enrollment-client.js') -PathType Leaf)
   if ((Test-Path -LiteralPath (Join-Path $Root 'node.exe') -PathType Leaf) -and
       $hasBridge -and
       (Test-Path -LiteralPath (Join-Path $Root 'node_modules') -PathType Container)) {
