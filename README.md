@@ -20,7 +20,7 @@ Este apartado es el contrato del agente. Lo que sigue describe lo que el código
 - `host_id` = nombre de la PC (hostname) normalizado: minúsculas, sin tildes, caracteres fuera de `[a-z0-9-]` pasan a `-`, los `-` repetidos se colapsan, sin `-` al inicio ni al final, máximo 40 caracteres. `display_name` = hostname tal cual.
 - Vale en toda instalación, nueva o reinstalación, y también en la PC que ya tenía una versión anterior. El instalador no pregunta el nombre. El runner lo vuelve a calcular en cada arranque: si se renombra la PC, el puesto cambia de nombre sin reinstalar.
 - No hay ningún valor compartido por defecto: ni `host_id`, ni nombre visible, ni puerto, ni dirección del servidor. Si falta la dirección del servidor, o el hostname no da un nombre válido, el instalador y el agente fallan con un mensaje claro y no instalan ni arrancan.
-- Conservar un `host_id` anterior es una decisión explícita: `-KeepHostId <valor>` en el instalador (`--keep-host-id` en el `.exe`). `-HostId <valor>` (o `--host-id`) también fija un nombre explícito. En ambos casos queda registrado en la configuración como `host_id_source = explicit`; sin eso el nombre sale siempre del hostname.
+- Conservar un `host_id` anterior es una decisión explícita: `-KeepHostId <valor>` en el instalador PowerShell. `-HostId <valor>` también fija un nombre explícito. En ambos casos queda registrado en la configuración como `host_id_source = explicit`; sin eso el nombre sale siempre del hostname. El EXE firmado no permite esos overrides.
 - El servidor no renombra ni borra filas: el puesto anterior queda fuera de línea con su historial y el vínculo del puesto anterior no migra (se vuelve a escanear el QR).
 - Identificador de instalación: el agente genera una vez un identificador (`installation_id`, UUID) y lo guarda en `installation-id.json`; lo envía en `scanner.register`. Es un dato técnico, no una credencial. Si el servidor responde `scanner.registered` con `ok:false` y `error_code: SCANNER_HOST_ID_IN_USE` (otra instalación activa usa ese nombre), el agente informa el conflicto (estado `host_conflict`, visible en el ícono y en el log), cierra los lectores y NO reintenta: no hay bucle de reconexión. Si recibe `scanner.superseded` (la misma instalación abrió otra conexión) también deja de reconectar. El cartel "Conflicto de nombre" del ícono significa que otra instalación activa usa el mismo nombre de puesto: este agente cerró el lector y espera. Para salir hay que resolver el nombre duplicado (renombrar una de las PC o fijar otro con `-KeepHostId`) y reiniciar el agente con el menú del ícono "Reiniciar puente" (o, como Administrador, `.\run-session-hub-bridge.ps1 -Mode stop-task -Root C:\ProgramData\SessionHubScannerBridge` y luego `-Mode start-task -Root C:\ProgramData\SessionHubScannerBridge`; el `-Root` por defecto del script es una carpeta de desarrollo y sin él el comando falla).
 
@@ -76,7 +76,7 @@ Procedimiento MANUAL (respaldo, si el asistido no se puede usar), como Administr
   4. Instalar limpio desde el paquete (instala en `C:\ProgramData\SessionHubScannerBridge`): `.\install-session-hub-scanner.ps1 -BaseUrl <la dirección leída>`.
   5. Verificar: la instalación termina mostrando la línea `Puesto: <nombre de la PC en minúsculas> (origen: hostname) | Nombre visible: <nombre de la PC>`; el ícono junto al reloj muestra `<nombre de la PC> | lector: esperando` (o `abierto` con el puerto, si el lector está en modo serie); `C:\ProgramData\SessionHubScannerBridge\bridge-state.json` tiene `"host_state": "ok"`; las tareas `SessionHubScannerBridge` y `SessionHubScannerBridgeTray` existen y corren (`.\run-session-hub-bridge.ps1 -Mode status-task -Root C:\ProgramData\SessionHubScannerBridge`).
   Si algo sale mal, se detiene el agente nuevo y se vuelve a renombrar la carpeta de respaldo a su nombre original.
-- El instalador `.exe` se comporta igual que el `.ps1`: sin `--base-url` reutiliza la dirección guardada por la instalación anterior y, si no hay ninguna, falla con un mensaje claro; nunca usa una dirección por defecto.
+- El EXE firmado no reutiliza ni recibe `--base-url`: sólo usa el origin HTTPS incorporado al construirlo y abre el flujo de enrolamiento. La reutilización de una dirección guardada pertenece al instalador `.ps1` asistido.
 - En una reinstalación, si no se pasa `-BaseUrl`, se toma la dirección del servidor guardada en la configuración anterior (es la que ya usaba, no un valor por defecto); si no hay ninguna, el instalador falla.
 - Esta versión no incluye claves, canales ni secretos en el paquete. El secreto compartido, si el servidor lo exige, se entrega aparte y se pasa en la instalación.
 
@@ -283,14 +283,20 @@ Flujo:
 
 ## Paquete de instalación .exe
 
-Para enrolar el puente, generá un código desde la pantalla de lectores de la app con el nombre del puesto. Desde una sesión de administrador, ejecutá el instalador del paquete con `--enroll --base-url <origen-https-de-la-app>`. La ventana pide el código corto. El instalador guarda la credencial del puesto con acceso restringido y muestra cuándo se registra el agente y qué lectores están abiertos. Una reinstalación reutiliza la credencial y el identificador guardados.
+Para enrolar el puente, generá un código desde la pantalla de lectores de la app con el nombre del puesto. El origin HTTPS queda fijado durante el build dentro del EXE y, al abrirlo sin argumentos, el manifiesto del ejecutable solicita elevación y entra en `-Enroll`. La ventana pide el código corto. El instalador guarda la credencial del puesto con acceso restringido y muestra cuándo se registra el agente y qué lectores están abiertos. Una reinstalación reutiliza la credencial y el identificador guardados.
 
 Build:
 
 ```powershell
 Set-Location C:\gestor_produccion\backend\tools\session-hub-scanner-bridge
-.\build-session-hub-scanner-installer-exe.ps1 -Overwrite
+.\build-session-hub-scanner-installer-exe.ps1 `
+  -DeploymentOrigin https://deploy.example `
+  -MtExePath 'C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\mt.exe' `
+  -SigningMode UnsignedQA `
+  -Overwrite
 ```
+
+`UnsignedQA` es sólo para validación interna y deja el estado explícito en la salida. Para distribución firmada se requiere además `-SigningMode Authenticode`, un `-SigningThumbprint` ya presente en el almacén local y `-TimestampUrl https://timestamp.example/rfc3161`. El build no importa certificados ni acepta rutas de `mt.exe` desde `PATH`.
 
 Esto genera:
 - `C:\tmp\SessionHubScannerBridgeInstaller\SessionHubScannerBridgeInstaller.exe`
@@ -299,22 +305,14 @@ Esto genera:
 Uso:
 
 ```powershell
-& 'C:\tmp\SessionHubScannerBridgeInstaller\SessionHubScannerBridgeInstaller.exe' \
-  --base-url https://<servidor> \
-  --manifest-url https://tu-servidor/scanner-host/manifest.json \
-  --update-channel stable \
-  --task-name SessionHubScannerBridge \
-  --install-root C:\ProgramData\SessionHubScannerBridge \
-  --install-tray true \
-  --start-tray-task true \
-  --install-updater true \
-  --start-updater-task true
+& 'C:\tmp\SessionHubScannerBridgeInstaller\SessionHubScannerBridgeInstaller.exe'
 ```
 
 Notas:
+- el EXE firmado no acepta `--base-url`, `--enroll`, `--manifest-url`, flags de tarea ni otros overrides operativos: el origin y el modo de enrolamiento pertenecen al manifiesto firmado
+- las únicas opciones del EXE firmado son `--install-root <ruta>` y `--auto-reader-usb-ids <vid:pid,...>`; en ambos casos el origin sigue siendo el embebido
 - el instalador genera o actualiza `C:\ProgramData\SessionHubScannerBridge`
 - copia `node.exe` portable y `node_modules`, sin requerir Node instalado
-- si no te interesa levantar tasks al instante, pasá `--start-task false`, `--start-tray-task false` o `--start-updater-task false`
 
 ## Dos lectores USB en la misma PC y el mismo carrito
 
@@ -327,7 +325,7 @@ $readers = '[{"reader_id":"caja-izquierda","scanner_device_id":"USB-READER-LEFT"
 .\install-session-hub-scanner.ps1 -BaseUrl "https://<servidor>" -ReadersJson $readers
 ```
 
-El instalador persiste `readers_json` en `scanner-bridge-config.json`. El runner lo carga en cada arranque, por lo que el Scheduled Task único y las actualizaciones conservan la configuración. El instalador `.exe` acepta el mismo JSON con `--readers`.
+El instalador persiste `readers_json` en `scanner-bridge-config.json`. El runner lo carga en cada arranque, por lo que el Scheduled Task único y las actualizaciones conservan la configuración. El EXE firmado no acepta `--readers`: la configuración avanzada se hace con el instalador PowerShell de administración.
 
 `--shared-secret` / `SESSION_HUB_SCANNER_SHARED_SECRET` y `--symbology` / `SESSION_HUB_SCANNER_DEFAULT_SYMBOLOGY` conservan el contrato de un lector. El instalador persiste esos valores locales para que el runner los inyecte al proceso, sin escribir el secreto en los logs ni en el Scheduled Task.
 
@@ -343,7 +341,7 @@ Para reconfigurar los lectores de una instalación actual, identificá los dispo
 .\install-session-hub-scanner.ps1 -ReconfigureReaders -ReadersJson $readers
 ```
 
-El ejecutable ofrece `--reconfigure-readers --readers-json`. Conservá cada `reader_id` para mantener sus vinculaciones. El instalador comprueba que cada selección identifica un puerto distinto, espera los ACK pendientes y reemplaza sólo la asignación de lectores. Declara éxito cuando la conexión registra y los puertos seleccionados abren. Si la comprobación falla, restaura la configuración anterior cuando el agente termina de confirmar sus lecturas pendientes.
+La reconfiguración avanzada se hace con el instalador PowerShell, no con el EXE firmado. Conservá cada `reader_id` para mantener sus vinculaciones. El instalador comprueba que cada selección identifica un puerto distinto, espera los ACK pendientes y reemplaza sólo la asignación de lectores. Declara éxito cuando la conexión registra y los puertos seleccionados abren. Si la comprobación falla, restaura la configuración anterior cuando el agente termina de confirmar sus lecturas pendientes.
 
 ### Límite actual de cierre E2E
 

@@ -28,9 +28,93 @@ test("the signed executable embeds a hashed payload manifest with an explicit HT
   assert.match(build, /\$launcherTemplate\.LastIndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);
   assert.doesNotMatch(build, /\$launcherTemplate\.Split\(\$marker\)/);
   assert.match(build, /\$launcherTemplate\.Replace\(\$marker, \$manifestJson\)/);
-  assert.match(build, /pkg \$embeddedLauncher/);
+  assert.match(build, /npx --yes pkg@5\.8\.1 \$embeddedLauncher/);
   assert.doesNotMatch(build, /pkg \(Join-Path \$source 'installer-launcher\.js'\)/);
   assert.doesNotMatch(build, /Copy-Item -Path \$launcher -Destination \$payload/);
+});
+
+test("documentation and build output do not advertise rejected signed-EXE overrides", () => {
+  const readme = read("README.md");
+  assert.match(readme, /el EXE firmado no acepta `--base-url`, `--enroll`, `--manifest-url`/);
+  assert.match(readme, /las únicas opciones del EXE firmado son `--install-root <ruta>` y `--auto-reader-usb-ids <vid:pid,\.\.\.>`/);
+  assert.match(build, /Uso del EXE firmado: ejecútelo sin argumentos; el origin y -Enroll están embebidos\./);
+  assert.match(build, /El EXE firmado rechaza --base-url, --manifest-url y cualquier otro override operativo\./);
+});
+
+function windowsPowerShell() {
+  return path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+function windowsSdkMt() {
+  const binRoot = path.join(process.env["ProgramFiles(x86)"], "Windows Kits", "10", "bin");
+  const versions = fs.readdirSync(binRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+  for (const version of versions) {
+    const mt = path.join(binRoot, version, "x64", "mt.exe");
+    if (fs.existsSync(mt)) return mt;
+  }
+  throw new Error("WINDOWS_SDK_MT_NOT_FOUND");
+}
+
+function elevatedWindowsToken() {
+  const result = spawnSync(windowsPowerShell(), [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "[bool]([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+  ], { encoding: "utf8" });
+  return result.status === 0 && result.stdout.trim().toLowerCase() === "true";
+}
+
+test("Windows only: pkg 5.8.1 executable keeps its boot overlay after mt embeds requireAdministrator", { skip: process.platform !== "win32" }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scanner-authenticode-real-build-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const output = path.join(dir, "output");
+  const mt = windowsSdkMt();
+  const buildResult = spawnSync(windowsPowerShell(), [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    path.join(root, "build-session-hub-scanner-installer-exe.ps1"),
+    "-SourceRoot",
+    root,
+    "-OutputDir",
+    output,
+    "-DeploymentOrigin",
+    "https://deploy.example",
+    "-MtExePath",
+    mt,
+    "-SigningMode",
+    "UnsignedQA",
+    "-Overwrite",
+  ], { cwd: root, encoding: "utf8", timeout: 10 * 60 * 1000, maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(buildResult.status, 0, `${buildResult.stdout}\n${buildResult.stderr}`);
+  const exe = path.join(output, "SessionHubScannerBridgeInstaller.exe");
+  assert.equal(fs.existsSync(exe), true);
+
+  const extractedManifest = path.join(dir, "installer.manifest.xml");
+  const extract = spawnSync(mt, [
+    `-inputresource:${exe};#1`,
+    `-out:${extractedManifest}`,
+  ], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(extract.status, 0, `${extract.stdout}\n${extract.stderr}`);
+  assert.match(fs.readFileSync(extractedManifest, "utf8"), /requestedExecutionLevel level="requireAdministrator"/);
+
+  assert.equal(elevatedWindowsToken(), true, "WINDOWS_RUNNER_NOT_ELEVATED_FOR_PACKAGED_BOOT");
+  const rejected = spawnSync(exe, ["--not-permitted"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 60_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const bootOutput = `${rejected.stdout}\n${rejected.stderr}`;
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /^El paquete firmado sólo admite --install-root y --auto-reader-usb-ids\.$/m);
+  assert.doesNotMatch(bootOutput, /NOT_ADMIN|Puesto:|SCANNER_ENROLLMENT/);
 });
 
 test("Authenticode release mode requires a chosen certificate, timestamp URL with path, UAC manifest and post-sign verification", () => {

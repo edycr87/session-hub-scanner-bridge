@@ -184,7 +184,7 @@ $embeddedLauncher = Join-Path $root 'installer-launcher.embedded.js'
 [IO.File]::WriteAllText($embeddedLauncher, $launcherTemplate.Replace($marker, $manifestJson), (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "Empaquetando installer.exe..."
-npx --yes pkg $embeddedLauncher --targets node18-win-x64 --output $installerExe
+npx --yes pkg@5.8.1 $embeddedLauncher --targets node18-win-x64 --output $installerExe
 if (-not (Test-Path $installerExe)) {
   throw "No se pudo generar $installerExe"
 }
@@ -203,6 +203,6 @@ Write-Host ("  Payload  : {0}" -f $payload)
 Write-Host ("  Version  : {0}" -f $packageVersion)
 Write-Host "Build QA sin firma: -DeploymentOrigin https://deploy.example -MtExePath C:\SDK\bin\x64\mt.exe -SigningMode UnsignedQA"
 Write-Host "Build release: -DeploymentOrigin https://deploy.example -MtExePath C:\SDK\bin\x64\mt.exe -SigningMode Authenticode -SigningThumbprint <thumbprint> -TimestampUrl https://timestamp.example/rfc3161"
-Write-Host "Uso sugerido:"
-Write-Host "  $installerExe --base-url <direccion-del-servidor> --manifest-url <direccion-del-manifest>"
-Write-Host "  (el nombre del puesto es el nombre de la PC y el lector se detecta solo; --keep-host-id, --host-id, --serial-port y --reader-usb-id son excepciones explicitas)"
+Write-Host "Uso del EXE firmado: ejecútelo sin argumentos; el origin y -Enroll están embebidos."
+Write-Host "Opcionales permitidos: --install-root <ruta> y --auto-reader-usb-ids <vid:pid,...>."
+Write-Host "El EXE firmado rechaza --base-url, --manifest-url y cualquier otro override operativo."
