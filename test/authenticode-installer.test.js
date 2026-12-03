@@ -100,8 +100,11 @@ test("Windows only: pkg 5.8.1 executable keeps its boot overlay after mt embeds 
   assert.equal(fs.existsSync(exe), true);
 
   const extractedManifest = path.join(dir, "installer.manifest.xml");
+  // spawnSync invokes mt.exe directly: the resource selector is one argv item,
+  // so the semicolon cannot be interpreted by a shell.
+  const inputResource = `-inputresource:${exe};#1`;
   const extract = spawnSync(mt, [
-    `-inputresource:${exe};#1`,
+    inputResource,
     `-out:${extractedManifest}`,
   ], { encoding: "utf8", timeout: 30_000 });
   assert.equal(extract.status, 0, `${extract.stdout}\n${extract.stderr}`);
@@ -132,7 +135,11 @@ test("Authenticode release mode requires a chosen certificate, timestamp URL wit
   assert.match(sign, /Thumbprint/);
   assert.match(build, /UNSIGNED_QA: ejecutable generado sin Authenticode/);
   assert.match(fn(build, "Resolve-MtExe"), /MtExePath debe ser la ruta absoluta/);
-  assert.match(fn(build, "Embed-RequireAdministratorManifest"), /requireAdministrator/);
+  const embed = fn(build, "Embed-RequireAdministratorManifest");
+  assert.match(embed, /requireAdministrator/);
+  assert.match(embed, /\$outputResource = "-outputresource:\$Path;#1"/);
+  assert.match(embed, /& \$MtExe -nologo -manifest \$manifestPath \$outputResource/);
+  assert.doesNotMatch(embed, /"-manifest:\$manifestPath"/);
   assert.match(build, /Embed-RequireAdministratorManifest -Path \$installerExe -MtExe \$mtExe/);
   assert.ok(build.indexOf("Embed-RequireAdministratorManifest") < build.indexOf("Sign-AndVerifyInstaller -Path $installerExe"));
   assert.doesNotMatch(build, /Import-PfxCertificate|Export-PfxCertificate|ConvertTo-SecureString/);

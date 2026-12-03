@@ -64,7 +64,11 @@ function Embed-RequireAdministratorManifest {
 '@
   try {
     [IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($false)))
-    & $MtExe -nologo "-manifest:$manifestPath" "-outputresource:$Path;#1"
+    # mt.exe expects the manifest input as its own argument. Keep the resource
+    # selector in one quoted argument so its semicolon never becomes a shell
+    # command separator when the executable path contains spaces.
+    $outputResource = "-outputresource:$Path;#1"
+    & $MtExe -nologo -manifest $manifestPath $outputResource
     if ($LASTEXITCODE -ne 0) { throw "mt.exe falló con exit code $LASTEXITCODE." }
   } finally {
     Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
