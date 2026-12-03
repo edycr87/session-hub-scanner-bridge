@@ -76,7 +76,7 @@ function getPath(port) {
           port.portName ||
           port.name);
 }
-function candidate(port) {
+function candidate(port, includeAliases = false) {
   const serial = String(port.serialNumber || "").trim();
   const pnp = String(port.pnpId || "").trim();
   const usb = (
@@ -84,10 +84,12 @@ function candidate(port) {
     ":" +
     String(port.productId || "")
   ).replace(/^:|:$/g, "");
-  return {
+  const item = {
     path: getPath(port),
     device: serial || pnp || usb || String(getPath(port) || "").toLowerCase(),
   };
+  if (includeAliases) item.aliases = [serial, pnp, usb, item.device].filter(Boolean);
+  return item;
 }
 function same(a, b) {
   return (
@@ -1020,7 +1022,7 @@ function ack(payload) {
   else fail(scan, reason || "ack_rejected");
 }
 async function choose(reader, ports) {
-  const candidates = ports.map(candidate).filter((item) => item.path);
+  const candidates = ports.map((port) => candidate(port, true)).filter((item) => item.path);
   const nonBluetooth = candidates.filter(
     (item) => !/BTHENUM|Bluetooth/i.test(item.device),
   );
@@ -1044,14 +1046,12 @@ async function choose(reader, ports) {
     }
     return usable.find((item) => /^COM/i.test(item.path)) || usable[0] || null;
   }
-  return (
-    usable.find(
-      (item) =>
-        (!reader.serial_port || same(item.path, reader.serial_port)) &&
-        (!reader.scanner_device_id ||
-          same(item.device, reader.scanner_device_id)),
-    ) || null
+  const matches = usable.filter(
+    (item) =>
+      (!reader.serial_port || same(item.path, reader.serial_port)) &&
+      (!reader.scanner_device_id || item.aliases.some((id) => same(id, reader.scanner_device_id))),
   );
+  return matches.length === 1 ? matches[0] : null;
 }
 function scheduleReader(reader, reason) {
   if (stopped || reader.retry) return;
@@ -1171,7 +1171,7 @@ async function startReader(reader) {
       reader_id: reader.reader_id,
       requested_port: reader.serial_port || null,
       requested_device_id: reader.scanner_device_id || null,
-      available: ports.map(candidate),
+      available: ports.map((port) => candidate(port)),
     });
     if (!selected)
       throw new Error(
