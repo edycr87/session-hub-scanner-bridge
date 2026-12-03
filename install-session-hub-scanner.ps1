@@ -454,7 +454,7 @@ function Merge-PreservedConfig {
     Write-Host 'Config preservada: serial_port (fijado a mano)'
   }
   $script:PreservedOptionalConfig = @{}
-  foreach ($optional in @('update_window', 'update_quiet_seconds')) {
+  foreach ($optional in @('update_window', 'update_quiet_seconds', 'enrollment_credential', 'auto_reader_usb_ids')) {
     if ($null -ne $stored.$optional) {
       $script:PreservedOptionalConfig[$optional] = $stored.$optional
     }
@@ -508,6 +508,7 @@ function Invoke-InstallPreflight {
     install_updater = (Normalize-Boolean -Value $Cfg.InstallUpdater)
     readers = (Get-PlannedReaders -ReadersJson $Cfg.ReadersJson)
     shared_secret_present = -not [string]::IsNullOrWhiteSpace([string]$Cfg.SharedSecret)
+    enrollment_credential_present = -not [string]::IsNullOrWhiteSpace([string]$script:PreservedOptionalConfig.enrollment_credential)
   }
   $plannedPath = Join-Path ([System.IO.Path]::GetTempPath()) ('session-hub-planned-' + [guid]::NewGuid().ToString('N') + '.json')
   $reportPath = Join-Path ([System.IO.Path]::GetTempPath()) ('session-hub-preinstall-diagnostic-' + (Get-Date).ToString('yyyyMMddTHHmmss') + '.json')

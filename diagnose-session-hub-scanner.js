@@ -29,6 +29,8 @@ const NEW_INSTALLER_KEYS = [
   "reader_device_id",
   "readers_json",
   "shared_secret",
+  "enrollment_credential",
+  "auto_reader_usb_ids",
   "symbology",
   "serial_fallback",
   "serial_interactive",
@@ -369,6 +371,7 @@ function evaluate(facts, options = {}) {
   for (const proc of facts.processes || []) if (proc.secret_present) secretOutside.push("process " + proc.pid);
   for (const launcher of facts.startup_launchers || []) if (launcher.secret_present) secretOutside.push("startup " + launcher.path);
   const storedSecret = Boolean(stored.shared_secret && stored.shared_secret.present);
+  const storedEnrollment = Boolean(stored.enrollment_credential && stored.enrollment_credential.present);
 
   if (context !== "ota") {
     // Legacy hybrid keys: reviewed in EVERY root (an old root's mode matters
@@ -408,6 +411,7 @@ function evaluate(facts, options = {}) {
         else if (!sameReaders(storedReaders, planned.readers)) block("READERS_WOULD_CHANGE", "readers_json");
       }
       if (storedSecret && !planned.shared_secret_present) block("SECRET_WOULD_BE_LOST", "shared_secret");
+      if (storedEnrollment && !planned.enrollment_credential_present) block("SECRET_WOULD_BE_LOST", "enrollment_credential");
       const plannedSecretSource = storedSecret || planned.shared_secret_present;
       if (secretOutside.length && !plannedSecretSource)
         block("SECRET_OUTSIDE_CONFIG", secretOutside.join("; "));
