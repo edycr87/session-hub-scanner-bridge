@@ -31,9 +31,37 @@ test("the signed executable embeds a hashed payload manifest with an explicit HT
   assert.match(build, /\$launcherTemplate\.LastIndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);
   assert.doesNotMatch(build, /\$launcherTemplate\.Split\(\$marker\)/);
   assert.match(build, /\$launcherTemplate\.Replace\(\$marker, \$manifestJson\)/);
-  assert.match(build, /npx --yes pkg@5\.8\.1 \$embeddedLauncher/);
-  assert.doesNotMatch(build, /pkg \(Join-Path \$source 'installer-launcher\.js'\)/);
+  assert.ok(build.includes("$nodeVersion -notmatch '^v22\\.'"));
+  assert.match(build, /--experimental-sea-config \$seaConfigPath/);
+  assert.match(build, /npx --yes postject@1\.0\.0-alpha\.6 \$installerExe NODE_SEA_BLOB \$seaBlob/);
+  assert.match(build, /--sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2/);
+  assert.doesNotMatch(build, /\bpkg@|\bpkg \$embeddedLauncher/);
   assert.doesNotMatch(build, /Copy-Item -Path \$launcher -Destination \$payload/);
+});
+
+test("Node 22 locally prepares the launcher CJS SEA blob", { skip: !process.versions.node.startsWith("22.") }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scanner-sea-preparation-"));
+  try {
+    const main = path.join(dir, "installer-launcher.embedded.js");
+    const blob = path.join(dir, "installer.sea.blob");
+    const config = path.join(dir, "installer.sea-config.json");
+    fs.writeFileSync(main, launcher.replace("/*__SESSION_HUB_PAYLOAD_MANIFEST__*/ null", JSON.stringify({ schema: "session-hub-scanner-installer-payload/v1", deployment_origin: "https://deploy.example", files: [] })));
+    fs.writeFileSync(config, JSON.stringify({
+      main,
+      output: blob,
+      disableExperimentalSEAWarning: true,
+      useCodeCache: false,
+      execArgvExtension: "none",
+    }));
+    const prepared = spawnSync(process.execPath, ["--experimental-sea-config", config], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(prepared.status, 0, `${prepared.stdout}\n${prepared.stderr}`);
+    assert.ok(fs.statSync(blob).size > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("documentation and build output do not advertise rejected signed-EXE overrides", () => {
@@ -71,7 +99,7 @@ function elevatedWindowsToken() {
   return result.status === 0 && result.stdout.trim().toLowerCase() === "true";
 }
 
-test("Windows only: pkg 5.8.1 executable keeps its boot overlay after mt embeds requireAdministrator", { skip: process.platform !== "win32" }, (t) => {
+test("Windows only: Node SEA executable keeps its boot and PE manifest after injection", { skip: process.platform !== "win32" }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scanner-authenticode-real-build-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const output = path.join(dir, "output");
@@ -98,6 +126,7 @@ test("Windows only: pkg 5.8.1 executable keeps its boot overlay after mt embeds 
   assert.equal(buildResult.status, 0, `${buildResult.stdout}\n${buildResult.stderr}`);
   const exe = path.join(output, "SessionHubScannerBridgeInstaller.exe");
   assert.equal(fs.existsSync(exe), true);
+  assert.ok(fs.readFileSync(exe).includes(Buffer.from("NODE_SEA_BLOB")));
 
   const extractedManifest = path.join(dir, "installer.manifest.xml");
   // spawnSync invokes mt.exe directly: the resource selector is one argv item,
@@ -140,6 +169,9 @@ test("Authenticode release mode requires a chosen certificate, timestamp URL wit
   assert.match(embed, /\$outputResource = "-outputresource:\$Path;#1"/);
   assert.match(embed, /& \$MtExe -nologo -manifest \$manifestPath \$outputResource/);
   assert.doesNotMatch(embed, /"-manifest:\$manifestPath"/);
+  assert.match(fn(build, "Resolve-SigntoolExe"), /signtool\.exe/);
+  assert.match(fn(build, "Remove-ExistingAuthenticodeSignature"), /signtool\.exe no pudo quitar/);
+  assert.match(build, /Remove-ExistingAuthenticodeSignature -Path \$installerExe -SigntoolExe \$signtoolExe/);
   assert.match(build, /Embed-RequireAdministratorManifest -Path \$installerExe -MtExe \$mtExe/);
   assert.ok(build.indexOf("Embed-RequireAdministratorManifest") < build.indexOf("Sign-AndVerifyInstaller -Path $installerExe"));
   assert.doesNotMatch(build, /Import-PfxCertificate|Export-PfxCertificate|ConvertTo-SecureString/);

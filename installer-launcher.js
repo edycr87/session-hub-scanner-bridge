@@ -5,9 +5,11 @@ const path = require("path");
 const process = global.process;
 const fs = require("fs");
 
-const launcherDir = process.pkg ? path.dirname(process.execPath) : __dirname;
+// In a Node SEA, __dirname is the directory of process.execPath; in source
+// QA it remains this file's directory. Neither mode consults cwd.
+const launcherDir = __dirname;
 // build-session-hub-scanner-installer-exe.ps1 replaces this exact marker in
-// the source passed to pkg. A signed executable therefore carries the hashes
+// the CommonJS source passed to the Node SEA builder. A signed executable therefore carries the hashes
 // it enforces; it never trusts an external manifest next to mutable scripts.
 const EMBEDDED_PAYLOAD_MANIFEST = /*__SESSION_HUB_PAYLOAD_MANIFEST__*/ null;
 let stagedPayloadDir = null;
@@ -141,7 +143,7 @@ function resolveInstallerScript() {
   if (EMBEDDED_PAYLOAD_MANIFEST) return verifyAndStageEmbeddedPayload();
   // UNSIGNED_QA_SOURCE_ONLY: this source file is not a deployable signed artifact. Its
   // external lookup exists only for explicitly unsigned developer/QA runs;
-  // pkg always receives a generated source with an embedded manifest.
+  // the SEA builder always receives a generated source with an embedded manifest.
   const candidatePaths = [
     launcherDir,
     path.join(launcherDir, "payload"),

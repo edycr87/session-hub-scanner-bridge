@@ -86,7 +86,7 @@ Para ejecutar en una PC cliente instalada:
 - no hace falta Node.js del sistema si el paquete fue generado con runtime portable.
 
 Para construir paquete o instalador desde el repositorio:
-- Node.js 18+ en Windows
+- Node.js 22 en Windows (el mismo binario genera el blob SEA y queda como runtime portable)
 - dependencias resueltas en la carpeta canónica
 
 ```powershell
@@ -296,7 +296,7 @@ Set-Location C:\gestor_produccion\backend\tools\session-hub-scanner-bridge
   -Overwrite
 ```
 
-`UnsignedQA` es sólo para validación interna y deja el estado explícito en la salida. Para distribución firmada se requiere además `-SigningMode Authenticode`, un `-SigningThumbprint` ya presente en el almacén local y `-TimestampUrl https://timestamp.example/rfc3161`. El build no importa certificados ni acepta rutas de `mt.exe` desde `PATH`.
+`UnsignedQA` es sólo para validación interna y deja el estado explícito en la salida. Para distribución firmada se requiere además `-SigningMode Authenticode`, un `-SigningThumbprint` ya presente en el almacén local y `-TimestampUrl https://timestamp.example/rfc3161`. El build no importa certificados ni acepta rutas de `mt.exe` desde `PATH`. Genera un Node SEA: el mismo Node.js 22 que prepara el blob se copia como runtime y recibe el launcher CJS embebido; `signtool.exe` del mismo SDK sólo elimina la firma de proveedor antes de la inyección y la firma Authenticode, si corresponde, ocurre al final.
 
 Esto genera:
 - `C:\tmp\SessionHubScannerBridgeInstaller\SessionHubScannerBridgeInstaller.exe`

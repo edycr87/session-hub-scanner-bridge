@@ -53,6 +53,21 @@ function Resolve-MtExe {
   return $resolved
 }
 
+function Resolve-SigntoolExe {
+  param([Parameter(Mandatory = $true)][string]$MtExe)
+  $candidate = Join-Path (Split-Path -Parent $MtExe) 'signtool.exe'
+  if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    throw 'No se encontró signtool.exe junto a mt.exe del Windows SDK.'
+  }
+  return (Resolve-Path -LiteralPath $candidate).Path
+}
+
+function Remove-ExistingAuthenticodeSignature {
+  param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$SigntoolExe)
+  & $SigntoolExe remove /s $Path
+  if ($LASTEXITCODE -ne 0) { throw "signtool.exe no pudo quitar la firma existente (exit code $LASTEXITCODE)." }
+}
+
 function Embed-RequireAdministratorManifest {
   param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$MtExe)
   $manifestPath = "$Path.manifest"
@@ -148,7 +163,12 @@ if (-not (Test-Path $SourceRoot)) {
 
 $source = (Resolve-Path $SourceRoot).Path
 $nodePath = (Get-Command node -ErrorAction Stop).Source
+$nodeVersion = (& $nodePath --version | Select-Object -First 1).Trim()
+if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v22\.') {
+  throw 'El instalador SEA requiere Node.js 22 para generar e inyectar el mismo runtime portable.'
+}
 $mtExe = Resolve-MtExe -Value $MtExePath
+$signtoolExe = Resolve-SigntoolExe -MtExe $mtExe
 $root = New-Item -ItemType Directory -Path $OutputDir -Force | Select-Object -ExpandProperty FullName
 $payload = Join-Path $root 'payload'
 if (Test-Path $payload) {
@@ -203,13 +223,29 @@ if ($markerFirst -lt 0 -or $markerFirst -ne $markerLast) {
 }
 $embeddedLauncher = Join-Path $root 'installer-launcher.embedded.js'
 [IO.File]::WriteAllText($embeddedLauncher, $launcherTemplate.Replace($marker, $manifestJson), (New-Object System.Text.UTF8Encoding($false)))
-
-Write-Host "Empaquetando installer.exe..."
-npx --yes pkg@5.8.1 $embeddedLauncher --targets node18-win-x64 --output $installerExe
-if (-not (Test-Path $installerExe)) {
-  throw "No se pudo generar $installerExe"
+$seaBlob = Join-Path $root 'installer.sea.blob'
+$seaConfigPath = Join-Path $root 'installer.sea-config.json'
+$seaConfig = [ordered]@{
+  main = $embeddedLauncher
+  output = $seaBlob
+  disableExperimentalSEAWarning = $true
+  useCodeCache = $false
+  execArgvExtension = 'none'
 }
+[IO.File]::WriteAllText($seaConfigPath, ($seaConfig | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+
+Write-Host "Preparando blob SEA de Node.js $nodeVersion..."
+& $nodePath --experimental-sea-config $seaConfigPath
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $seaBlob -PathType Leaf)) { throw 'No se pudo generar el blob SEA.' }
+
+# Generate and inject with the exact same Node 22 binary. mt.exe runs before
+# postject because pkg overlays are not stable after PE resource rewrites.
+Copy-Item -LiteralPath $nodePath -Destination $installerExe -Force
+Remove-ExistingAuthenticodeSignature -Path $installerExe -SigntoolExe $signtoolExe
 Embed-RequireAdministratorManifest -Path $installerExe -MtExe $mtExe
+Write-Host 'Inyectando launcher SEA...'
+npx --yes postject@1.0.0-alpha.6 $installerExe NODE_SEA_BLOB $seaBlob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+if ($LASTEXITCODE -ne 0) { throw "postject no pudo inyectar el blob SEA (exit code $LASTEXITCODE)." }
 
 if ($SigningMode -eq 'Authenticode') {
   $verified = Sign-AndVerifyInstaller -Path $installerExe -Thumbprint $SigningThumbprint -TimestampUrl $TimestampUrl
