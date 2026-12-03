@@ -156,7 +156,9 @@ function Resolve-InteractiveUser {
 function Stop-RunningTrayProcesses {
   $trayProcesses = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
-      $_.CommandLine -and $_.CommandLine -like "*tray-session-hub-bridge.ps1*"
+      $_.CommandLine -and
+        $_.CommandLine -like "*tray-session-hub-bridge.ps1*" -and
+        $_.CommandLine.ToLowerInvariant().Contains($root.ToLowerInvariant())
     }
 
   if (-not $trayProcesses) {
@@ -176,7 +178,9 @@ function Stop-RunningTrayProcesses {
 function Get-RunningTrayProcesses {
   $trayProcesses = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
-      $_.CommandLine -and $_.CommandLine -like "*tray-session-hub-bridge.ps1*"
+      $_.CommandLine -and
+        $_.CommandLine -like "*tray-session-hub-bridge.ps1*" -and
+        $_.CommandLine.ToLowerInvariant().Contains($root.ToLowerInvariant())
     }
   if (-not $trayProcesses) {
     return @()
@@ -299,9 +303,9 @@ function New-TrayTaskActionArgumentString {
 function Set-BridgeEnv {
   $configPath = Join-Path $root 'scanner-bridge-config.json'
   if (Test-Path $configPath) {
-    try { $stored = Get-Content -Path $configPath -Raw | ConvertFrom-Json; if ([string]::IsNullOrWhiteSpace($ReadersJson) -and $stored.readers_json) { $ReadersJson = [string]$stored.readers_json }; if ([string]::IsNullOrWhiteSpace($SharedSecret) -and $stored.shared_secret) { $SharedSecret = [string]$stored.shared_secret }; if ([string]::IsNullOrWhiteSpace($Symbology) -and $stored.symbology) { $Symbology = [string]$stored.symbology }; if ($stored.serial_fallback -ne $null) { $SerialFallback = [string]$stored.serial_fallback }; if ($stored.serial_interactive -ne $null) { $SerialInteractive = [string]$stored.serial_interactive } } catch { Trace-Runner "No se pudo leer configuracion bridge: $($_.Exception.Message)" }
+    try { $stored = Get-Content -Path $configPath -Raw | ConvertFrom-Json; if ([string]::IsNullOrWhiteSpace($ReadersJson) -and $stored.readers_json) { $ReadersJson = [string]$stored.readers_json }; if ([string]::IsNullOrWhiteSpace($SharedSecret) -and $stored.shared_secret) { $SharedSecret = [string]$stored.shared_secret }; if ([string]::IsNullOrWhiteSpace($Symbology) -and $stored.symbology) { $Symbology = [string]$stored.symbology }; if ($stored.serial_fallback -ne $null) { $SerialFallback = [string]$stored.serial_fallback }; if ($stored.serial_interactive -ne $null) { $SerialInteractive = [string]$stored.serial_interactive } } catch { Trace-Runner 'No se pudo leer la configuracion bridge; se usan solo valores ya declarados.' }
   }
-  Trace-Runner "Set-BridgeEnv: HostId=$HostId SerialPort=$(if ($SerialPort) { $SerialPort } else { '(auto)' }) InputMode=$InputMode BaseUrl=$BaseUrl"
+  Trace-Runner "Set-BridgeEnv: HostId=$HostId SerialPort=$(if ($SerialPort) { $SerialPort } else { '(auto)' }) InputMode=$InputMode"
   $env:SESSION_HUB_BASE_URL = $BaseUrl
   $env:SESSION_HUB_SCANNER_HOST_ID = $HostId
   $env:SESSION_HUB_SCANNER_DISPLAY_NAME = $DisplayName
@@ -329,6 +333,23 @@ function Set-BridgeEnv {
   # request file the updater writes; both live next to the config, never in it.
   $env:SESSION_HUB_SCANNER_STATE_FILE = Join-Path $root 'bridge-state.json'
   $env:SESSION_HUB_SCANNER_DRAIN_FILE = Join-Path $root 'update-drain.request'
+}
+
+function Rotate-BridgeLog {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $previous = $Path + '.previous'
+  if (Test-Path -LiteralPath $previous) {
+    Remove-Item -LiteralPath $previous -Force -ErrorAction Stop
+  }
+  Move-Item -LiteralPath $Path -Destination $previous -Force -ErrorAction Stop
+}
+
+function Rotate-BridgeLogs {
+  # Keep exactly one prior stdout/stderr pair. Native Start-Process redirection
+  # then creates UTF-8 byte logs rather than PowerShell's UTF-16 append files.
+  Rotate-BridgeLog -Path $out
+  Rotate-BridgeLog -Path $err
 }
 
 function Test-OtaActivationInProgress {
@@ -420,12 +441,30 @@ function Resolve-BridgeLaunchCommand {
   }
 }
 
+function ConvertTo-WindowsProcessArgument {
+  param([AllowEmptyString()][string]$Value)
+  if ($Value.Length -eq 0) { return '""' }
+  if ($Value -notmatch '[\s"]') { return $Value }
+  # CommandLineToArgvW-compatible quoting: duplicate backslashes that precede
+  # a quote and at the closing boundary, then enclose the whole argument.
+  $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
+}
+
+function ConvertTo-WindowsProcessArgumentList {
+  param([object[]]$Values)
+  return (($Values | ForEach-Object { ConvertTo-WindowsProcessArgument -Value ([string]$_) }) -join ' ')
+}
+
+function Test-CommandLineHasExactPath {
+  param([string]$CommandLine, [string]$Path)
+  if ([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($Path)) { return $false }
+  $escapedPath = [regex]::Escape($Path)
+  return [regex]::IsMatch($CommandLine, '(?i)(?:^|\s)"?' + $escapedPath + '"?(?=\s|$)')
+}
+
 function Find-RunningBridgeProcesses {
-  $bridgeScriptPath = $bridgeScript.ToLowerInvariant()
-  $bridgeScriptName = [IO.Path]::GetFileName($bridgeScriptPath)
-  $bridgeExePath = $bridgeExe.ToLowerInvariant()
-  $bridgeExeName = [IO.Path]::GetFileName($bridgeExePath)
-  $targetHostId = $HostId.ToLowerInvariant()
   $processes = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.Name -eq 'node.exe' -or $_.Name -eq 'session-hub-scanner-bridge.exe'
   }
@@ -441,23 +480,20 @@ function Find-RunningBridgeProcesses {
     }
 
     $normalized = $proc.CommandLine.ToLowerInvariant()
-    $isBridgeProcess = $normalized.Contains('bridge.js') -or
-      $normalized.Contains($bridgeScriptPath) -or
-      $normalized.Contains($bridgeScriptName) -or
-      $normalized.Contains($bridgeExePath) -or
-      $normalized.Contains($bridgeExeName) -or
-      $normalized.Contains('session-hub-scanner-bridge')
-
-    if (-not $isBridgeProcess) {
+    # Keep the cheap root prefilter for old task diagnostics, but only accept
+    # an exact installed bridge.js/exe path. A sibling root is never ours.
+    $inThisRoot = $normalized.Contains($root.ToLowerInvariant())
+    if (-not $inThisRoot) {
+      Trace-Runner "Running bridge candidate skipped by root mismatch: PID=$($proc.ProcessId)"
       continue
     }
-
-    # A process that runs from this install root is ours whatever name it was
-    # started with (for example after the station was renamed to its hostname).
-    $inThisRoot = $normalized.Contains($root.ToLowerInvariant())
-    $procHostId = Resolve-HostFromCommandLine -commandLine $proc.CommandLine
-    if (-not $inThisRoot -and $targetHostId -and $procHostId -and $procHostId.ToLowerInvariant() -ne $targetHostId) {
-      Trace-Runner "Running bridge candidate skipped by host-id mismatch: PID=$($proc.ProcessId) candidateHost=$procHostId target=$targetHostId"
+    $isBridgeProcess = if ($proc.Name -eq 'node.exe') {
+      Test-CommandLineHasExactPath -CommandLine $proc.CommandLine -Path $bridgeScript
+    } else {
+      Test-CommandLineHasExactPath -CommandLine $proc.CommandLine -Path $bridgeExe
+    }
+    if (-not $isBridgeProcess) {
+      Trace-Runner "Running bridge candidate skipped by exact path mismatch: PID=$($proc.ProcessId)"
       continue
     }
 
@@ -498,38 +534,112 @@ function Resolve-HostFromCommandLine {
 
   return $null
 }
+function Wait-BridgeStopped {
+  param([int]$TimeoutSeconds = 15)
+  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+  do {
+    if (@(Get-RunningBridgeProcesses).Count -eq 0) { return $true }
+    Start-Sleep -Milliseconds 250
+  } while ((Get-Date) -lt $deadline)
+  return (@(Get-RunningBridgeProcesses).Count -eq 0)
+}
+
+function Wait-TaskStopped {
+  param([int]$TimeoutSeconds = 15)
+  $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+  do {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $task -or [string]$task.State -ne 'Running') { return $true }
+    Start-Sleep -Milliseconds 250
+  } while ((Get-Date) -lt $deadline)
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  return (-not $task -or [string]$task.State -ne 'Running')
+}
+
 function Stop-RunningBridge {
+  param([int]$TimeoutSeconds = 15)
   $running = @(Get-RunningBridgeProcesses)
 
   if (-not $running -or $running.Count -eq 0) {
     Trace-Runner "No running bridge process found for HostId=$HostId"
     Write-Host "No hay procesos bridge activos para detener."
-    return
+    return $true
   }
 
-  $running | ForEach-Object {
+  $failed = @()
+  foreach ($proc in $running) {
+    $processId = [int]$proc.ProcessId
     try {
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-      Write-Host "Proceso bridge detenido: PID=$($_.ProcessId)"
-      Trace-Runner "Stopped bridge PID=$($_.ProcessId)"
+      Stop-Process -Id $processId -Force -ErrorAction Stop
+      Write-Host "Proceso bridge detenido: PID=$processId"
+      Trace-Runner "Stopped bridge PID=$processId"
     } catch {
-      Write-Host "No pude detener proceso $($_.ProcessId): $($_.Exception.Message)"
-      Trace-Runner "Failed to stop bridge PID=$($_.ProcessId): $($_.Exception.Message)"
+      $failed += $processId
+      Write-Host "No pude detener proceso $processId."
+      Trace-Runner "Failed to stop bridge PID=$processId"
     }
+  }
+  if ($failed.Count -gt 0) {
+    throw "No se pudo detener el bridge del root instalado (PID: $($failed -join ', '))."
+  }
+  if (-not (Wait-BridgeStopped -TimeoutSeconds $TimeoutSeconds)) {
+    $remaining = @(Get-RunningBridgeProcesses | ForEach-Object { $_.ProcessId })
+    throw "El bridge del root instalado sigue activo tras $TimeoutSeconds s (PID: $($remaining -join ', '))."
+  }
+  return $true
+}
+
+function Get-BridgeLifetimeMutexName {
+  $bytes = [Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant())
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+    return "Global\SessionHubScannerBridge-$($hash.Substring(0, 24))"
+  } finally {
+    $sha.Dispose()
   }
 }
 
+function Enter-BridgeLifetimeMutex {
+  $name = Get-BridgeLifetimeMutexName
+  $created = $false
+  try {
+    $mutex = [Threading.Mutex]::new($true, $name, [ref]$created)
+  } catch {
+    throw "No se pudo adquirir la exclusión global del bridge: $($_.Exception.Message)"
+  }
+  if (-not $created) {
+    $mutex.Dispose()
+    return $null
+  }
+  return $mutex
+}
+
 function Start-Bridge {
-  Trace-Runner "Start-Bridge requested: HostId=$HostId BaseUrl=$BaseUrl InputMode=$InputMode SerialPort=$(if ($SerialPort) { $SerialPort } else { '(auto)' })"
+  Trace-Runner "Start-Bridge requested: HostId=$HostId InputMode=$InputMode SerialPort=$(if ($SerialPort) { $SerialPort } else { '(auto)' })"
   if (Test-OtaActivationInProgress) {
     Trace-Runner 'Start-Bridge refused: OTA payload swap in progress; the updater restarts the bridge.'
     Write-Host 'Actualizacion en curso: el updater vuelve a iniciar el bridge.'
     return
   }
-  $staleDrain = Join-Path $root 'update-drain.request'
-  if (Test-Path -LiteralPath $staleDrain) {
-    Remove-Item -LiteralPath $staleDrain -Force -ErrorAction SilentlyContinue
-    Trace-Runner 'Removed stale update-drain.request before start.'
+  $drainPath = Join-Path $root 'update-drain.request'
+  if (Test-Path -LiteralPath $drainPath) {
+    $freshDrain = $false
+    try {
+      $drain = [System.IO.File]::ReadAllText($drainPath).TrimStart([char]0xFEFF) | ConvertFrom-Json
+      $requestedAt = [datetime]::Parse([string]$drain.requested_at).ToUniversalTime()
+      $age = ((Get-Date).ToUniversalTime() - $requestedAt).TotalSeconds
+      $freshDrain = $age -ge -300 -and $age -le 900
+    } catch {
+      Trace-Runner 'Drain request unreadable; treating it as stale only after OTA activation guard passed.'
+    }
+    if ($freshDrain) {
+      Trace-Runner 'Start-Bridge refused: fresh OTA drain request remains active.'
+      Write-Host 'Drenaje de actualizacion en curso: el bridge no se reinicia hasta que termine.'
+      return
+    }
+    Remove-Item -LiteralPath $drainPath -Force -ErrorAction SilentlyContinue
+    Trace-Runner 'Removed expired update-drain.request before start.'
   }
   if ([string]::IsNullOrWhiteSpace($HostId)) {
     Trace-Runner 'Start-Bridge refused: the hostname does not give a valid station name and none was declared.'
@@ -540,27 +650,48 @@ function Start-Bridge {
     throw 'Falta la direccion del servidor (BaseUrl). No hay direccion por defecto: no se arranca.'
   }
   Set-Location $root
-  Set-BridgeEnv
-
-  Stop-RunningBridge | Out-Null
-
-  $bridgeCommand = Resolve-BridgeLaunchCommand
-
-  $bridgeProcess = Start-Process -FilePath $bridgeCommand.FilePath `
-    -ArgumentList $bridgeCommand.ArgumentList `
-    -WorkingDirectory $root `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $out `
-    -RedirectStandardError $err `
-    -PassThru
-
-  $bridgePid = $bridgeProcess.Id
-  Write-Host "Arrancado daemon de bridge en background con argumentos explícitos."
-  Write-Host ("PID: {0}" -f $bridgePid)
-  Write-Host "LOG: $out"
-  Write-Host "ERR: $err"
-  Write-Host "HostId: $HostId | Modo: $InputMode | Puerto: $(if ($SerialPort) { $SerialPort } else { '(deteccion automatica)' }) | Runtime: $($bridgeCommand.Mode)"
-  Trace-Runner "Bridge started. PID=$bridgePid Runtime=$($bridgeCommand.Mode)"
+  $bridgeMutex = Enter-BridgeLifetimeMutex
+  if (-not $bridgeMutex) {
+    Trace-Runner 'Start-Bridge skipped: another bridge launcher owns this installed root.'
+    Write-Host 'El bridge ya está activo para este root; se conserva el agente existente.'
+    return
+  }
+  try {
+    if (@(Get-RunningBridgeProcesses).Count -gt 0) {
+      Trace-Runner 'Start-Bridge skipped: bridge process already active for this installed root.'
+      Write-Host 'El bridge ya está activo para este root; se conserva el agente existente.'
+      return
+    }
+    Set-BridgeEnv
+    $bridgeCommand = Resolve-BridgeLaunchCommand
+    Rotate-BridgeLogs
+    $launchArguments = ConvertTo-WindowsProcessArgumentList -Values @($bridgeCommand.ArgumentList)
+    # This is deliberately foreground. The scheduled task must represent the
+    # actual bridge lifetime, so Task Scheduler can report and stop it instead
+    # of only tracking a launcher that already returned.
+    Trace-Runner "Bridge foreground start. Runtime=$($bridgeCommand.Mode)"
+    Write-Host "Arrancando bridge en foreground bajo la tarea programada."
+    Write-Host "LOG: $out"
+    Write-Host "ERR: $err"
+    Write-Host "HostId: $HostId | Modo: $InputMode | Puerto: $(if ($SerialPort) { $SerialPort } else { '(deteccion automatica)' }) | Runtime: $($bridgeCommand.Mode)"
+    $bridgeProcess = Start-Process `
+      -FilePath $bridgeCommand.FilePath `
+      -ArgumentList $launchArguments `
+      -WorkingDirectory $root `
+      -WindowStyle Hidden `
+      -RedirectStandardOutput $out `
+      -RedirectStandardError $err `
+      -Wait `
+      -PassThru
+    $exitCode = $bridgeProcess.ExitCode
+    Trace-Runner "Bridge foreground exit. ExitCode=$exitCode Runtime=$($bridgeCommand.Mode)"
+    if ($exitCode -ne 0) {
+      throw "El bridge termino con codigo $exitCode. Revise $err"
+    }
+  } finally {
+    try { $bridgeMutex.ReleaseMutex() } catch {}
+    $bridgeMutex.Dispose()
+  }
 }
 
 function Ensure-TaskAction {
@@ -590,7 +721,9 @@ function Ensure-TaskAction {
     -Argument $arguments
   $trigger = New-ScheduledTaskTrigger -AtStartup
   $logonTrigger = New-ScheduledTaskTrigger -AtLogOn
-  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 20 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+  # Startup and logon can race at boot. A single task instance owns the
+  # foreground bridge and ignores duplicate trigger/manual starts.
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 20 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden
   $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($trigger, $logonTrigger) -Settings $settings -Principal $principal | Out-Null
@@ -631,7 +764,7 @@ function Ensure-TrayTaskAction {
 
   $trayAction = New-ScheduledTaskAction -Execute $pwsh -Argument $arguments
   $logonTrigger = New-ScheduledTaskTrigger -AtLogOn
-  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden
   $trayUser = Resolve-InteractiveUser
   if (-not $trayUser) {
     throw 'No se pudo resolver un usuario interactivo para la task de tray.'
@@ -656,12 +789,22 @@ function Ensure-TrayTaskAction {
 }
 
 function Start-Task {
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+  if ([string]$task.State -eq 'Running') {
+    Trace-Runner "Start-Task skipped: $TaskName already running."
+    Write-Host "Task $TaskName ya está activa; se conserva el agente existente."
+    return
+  }
   Start-ScheduledTask -TaskName $TaskName
   Write-Host "Task $TaskName iniciada."
 }
 
 function Start-TrayTask {
-  Stop-RunningTrayProcesses
+  if (@(Get-RunningTrayProcesses).Count -gt 0) {
+    Trace-Runner "Start-TrayTask skipped: a tray is already active for $root"
+    Write-Host 'La tray ya está activa para este root; se conserva el icono existente.'
+    return
+  }
   try {
     Start-ScheduledTask -TaskName $TrayTaskName
     Trace-Runner "Tray task start requested: $TrayTaskName"
@@ -680,6 +823,11 @@ function Start-TrayTask {
 
   # Fallback: lanzar tray en proceso del usuario actual para garantizar feedback gráfico inmediato
   try {
+    if (@(Get-RunningTrayProcesses).Count -gt 0) {
+      Trace-Runner "Tray fallback skipped: a tray became active for $root"
+      Write-Host 'La tray ya está activa para este root; se conserva el icono existente.'
+      return
+    }
     $trayScript = Join-Path $root 'tray-session-hub-bridge.ps1'
     $pwsh = Resolve-PowerShellExecutable
     if (-not $pwsh) {
@@ -712,8 +860,19 @@ function Start-TrayTask {
 }
 
 function Stop-Task {
-  Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-  Stop-RunningBridge
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if ($task -and [string]$task.State -eq 'Running') {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+  }
+  if (-not (Wait-TaskStopped -TimeoutSeconds 15)) {
+    throw "La tarea $TaskName sigue en ejecución tras solicitar la detención."
+  }
+  if (-not (Stop-RunningBridge -TimeoutSeconds 15)) {
+    throw "No se pudo confirmar la detención del bridge para $root."
+  }
+  if (@(Get-RunningBridgeProcesses).Count -gt 0) {
+    throw "La tarea se detuvo pero quedan procesos bridge en $root."
+  }
   Write-Host "Task $TaskName detenida."
 }
 
@@ -725,8 +884,8 @@ function Stop-TrayTask {
 }
 
 function Remove-Task {
-  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-  Stop-RunningBridge
+  Stop-Task
+  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
   Write-Host "Task $TaskName eliminada."
 }
 

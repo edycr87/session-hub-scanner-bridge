@@ -44,6 +44,22 @@ $outErr = Join-Path $root 'tray.log'
 $updateStatusPath = Join-Path $root 'update-status.json'
 $script:UpdateAlertShown = ''
 
+# Both the interactive scheduled task and the Startup launcher can fire during
+# logon. One tray process is allowed for this installed bridge in each Windows
+# session; another session gets its own Local mutex and icon.
+$sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$rootBytes = [Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant())
+$rootHash = ([Security.Cryptography.SHA256]::Create().ComputeHash($rootBytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+$trayMutexName = "Local\SessionHubScannerBridgeTray-$sessionId-$($rootHash.Substring(0, 16))"
+$createdTrayMutex = $false
+$script:TrayMutex = [Threading.Mutex]::new($true, $trayMutexName, [ref]$createdTrayMutex)
+if (-not $createdTrayMutex) {
+  Log-Text "Tray already running in this session for this root; exiting. Mutex=$trayMutexName"
+  $script:TrayMutex.Dispose()
+  exit 0
+}
+Log-Text "Tray mutex acquired. Mutex=$trayMutexName"
+
 $stateFilePath = Join-Path $root 'bridge-state.json'
 $uiPath = Join-Path $root 'ui'
 $script:DeclaredHostId = $HostId
@@ -934,6 +950,10 @@ try {
   $iconDisconnected.Dispose()
   $iconScan.Dispose()
   $iconError.Dispose()
+  if ($script:TrayMutex) {
+    try { $script:TrayMutex.ReleaseMutex() } catch {}
+    $script:TrayMutex.Dispose()
+  }
 }
 
 
