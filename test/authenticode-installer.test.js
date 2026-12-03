@@ -22,7 +22,10 @@ test("the signed executable embeds a hashed payload manifest with an explicit HT
   assert.match(build, /\[string\]\$DeploymentOrigin = ''/);
   assert.match(build, /ConvertTo-HttpsOrigin -Value \$DeploymentOrigin -Name 'DeploymentOrigin'/);
   assert.match(fn(build, "Get-PayloadManifest"), /session-hub-scanner-installer-payload\/v1/);
-  assert.match(fn(build, "Get-PayloadManifest"), /Get-FileHash -LiteralPath \$_.FullName -Algorithm SHA256/);
+  assert.match(fn(build, "Get-PayloadManifest"), /Get-Sha256Hex -LiteralPath \$_.FullName/);
+  assert.match(fn(build, "Get-Sha256Hex"), /\[Security\.Cryptography\.SHA256\]::Create\(\)/);
+  assert.match(fn(build, "Get-Sha256Hex"), /ComputeHash\(\$stream\)/);
+  assert.doesNotMatch(build, /Get-FileHash/);
   assert.match(build, /\$marker = '\/\*__SESSION_HUB_PAYLOAD_MANIFEST__\*\/ null'/);
   assert.match(build, /\$launcherTemplate\.IndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);
   assert.match(build, /\$launcherTemplate\.LastIndexOf\(\$marker, \[StringComparison\]::Ordinal\)/);

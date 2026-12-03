@@ -71,6 +71,23 @@ function Embed-RequireAdministratorManifest {
   }
 }
 
+function Get-Sha256Hex {
+  param([Parameter(Mandatory = $true)][string]$LiteralPath)
+  $stream = $null
+  $sha256 = $null
+  try {
+    # ComputeHash(Stream) reads incrementally and avoids an unavailable
+    # shell cmdlet in the constrained CI environment.
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $hash = $sha256.ComputeHash($stream)
+    return -join ($hash | ForEach-Object { $_.ToString('x2') })
+  } finally {
+    if ($sha256) { $sha256.Dispose() }
+    if ($stream) { $stream.Dispose() }
+  }
+}
+
 function Get-PayloadManifest {
   param([Parameter(Mandatory = $true)][string]$PayloadRoot, [Parameter(Mandatory = $true)][string]$Origin)
   $rootWithSeparator = $PayloadRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -78,7 +95,7 @@ function Get-PayloadManifest {
     $relative = $_.FullName.Substring($rootWithSeparator.Length).Replace('\', '/')
     [ordered]@{
       path = $relative
-      sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+      sha256 = Get-Sha256Hex -LiteralPath $_.FullName
       size = [int64]$_.Length
     }
   } | Sort-Object path)
