@@ -182,7 +182,7 @@ test("packaged zero-argument plan is pinned to its embedded origin and enrolls w
       schema: "session-hub-scanner-packaged-plan/v1",
       deployment_origin: "https://deploy.example",
       enroll: true,
-      install_root: "\\SessionHubScannerBridge",
+      install_root: `${process.env.ProgramData || ""}\\SessionHubScannerBridge`,
       auto_reader_usb_ids: null,
     });
     const override = spawnSync(process.execPath, [executableSource, "--base-url", "https://other.example", "--print-packaged-plan"], {
@@ -200,7 +200,7 @@ test("the first packaged enrollment delegates credential preservation to the ins
   assert.match(launcher, /installArgs\.push\("-Enroll"\)/);
   assert.match(launcher, /addPowerShellArg\(installArgs, "BaseUrl", embeddedOrigin\)/);
   assert.match(installer, /'enrollment_credential'/);
-  assert.match(installer, /if \(\$Enroll -and -not \$script:PreservedOptionalConfig\.enrollment_credential\)/);
+  assert.match(installer, /if \(\$Enroll -and -not \$script:PreservedOptionalConfig\.enrollment_credential -and -not \$config\.SharedSecret\)/);
 });
 
 test("a signed-launcher payload hash failure is rejected before PowerShell can run", () => {
