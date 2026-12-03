@@ -2,10 +2,124 @@ param(
   [string]$SourceRoot = 'C:\gestor_produccion\backend\tools\session-hub-scanner-bridge',
   [string]$OutputDir = 'C:\tmp\SessionHubScannerBridgeInstaller',
   [string]$InstallerExeName = 'SessionHubScannerBridgeInstaller.exe',
+  [string]$DeploymentOrigin = '',
+  [ValidateSet('UnsignedQA', 'Authenticode')]
+  [string]$SigningMode = 'UnsignedQA',
+  [string]$SigningThumbprint = '',
+  [string]$TimestampUrl = '',
+  # Explicit Windows SDK mt.exe, used to embed the UAC manifest before signing.
+  # Never resolve it through PATH in an elevated build.
+  [string]$MtExePath = '',
   [switch]$Overwrite
 )
 
 $ErrorActionPreference = 'Stop'
+
+function ConvertTo-HttpsOrigin {
+  param([string]$Value, [string]$Name)
+  try {
+    $uri = [Uri]$Value
+    if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/') {
+      throw 'invalid'
+    }
+    return $uri.GetLeftPart([UriPartial]::Authority)
+  } catch {
+    throw "$Name debe ser un origen HTTPS explícito (por ejemplo https://deploy.example)."
+  }
+}
+
+function ConvertTo-HttpsTimestampUrl {
+  param([string]$Value, [string]$Name)
+  try {
+    $uri = [Uri]$Value
+    if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or [string]::IsNullOrWhiteSpace($uri.AbsolutePath) -or $uri.AbsolutePath -eq '/') {
+      throw 'invalid'
+    }
+    return $uri.AbsoluteUri
+  } catch {
+    throw "$Name debe ser una URL HTTPS explícita con path de timestamp (por ejemplo https://timestamp.example/rfc3161)."
+  }
+}
+
+function Resolve-MtExe {
+  param([string]$Value)
+  if ([string]::IsNullOrWhiteSpace($Value) -or -not [IO.Path]::IsPathRooted($Value)) {
+    throw 'MtExePath debe ser la ruta absoluta de mt.exe del Windows SDK.'
+  }
+  $resolved = (Resolve-Path -LiteralPath $Value -ErrorAction Stop).Path
+  if ([IO.Path]::GetFileName($resolved) -ne 'mt.exe') {
+    throw 'MtExePath debe señalar exactamente mt.exe del Windows SDK.'
+  }
+  return $resolved
+}
+
+function Embed-RequireAdministratorManifest {
+  param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$MtExe)
+  $manifestPath = "$Path.manifest"
+  $manifest = @'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false" /></requestedPrivileges></security></trustInfo>
+</assembly>
+'@
+  try {
+    [IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($false)))
+    & $MtExe -nologo "-manifest:$manifestPath" "-outputresource:$Path;#1"
+    if ($LASTEXITCODE -ne 0) { throw "mt.exe falló con exit code $LASTEXITCODE." }
+  } finally {
+    Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Get-PayloadManifest {
+  param([Parameter(Mandatory = $true)][string]$PayloadRoot, [Parameter(Mandatory = $true)][string]$Origin)
+  $rootWithSeparator = $PayloadRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+  $files = @(Get-ChildItem -LiteralPath $PayloadRoot -File -Recurse | ForEach-Object {
+    $relative = $_.FullName.Substring($rootWithSeparator.Length).Replace('\', '/')
+    [ordered]@{
+      path = $relative
+      sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+      size = [int64]$_.Length
+    }
+  } | Sort-Object path)
+  if (-not $files.Count) { throw 'El payload quedó vacío; no se genera ejecutable.' }
+  return [ordered]@{
+    schema = 'session-hub-scanner-installer-payload/v1'
+    deployment_origin = $Origin
+    files = $files
+  }
+}
+
+function Sign-AndVerifyInstaller {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Thumbprint,
+    [Parameter(Mandatory = $true)][string]$TimestampUrl
+  )
+  $normalizedThumbprint = ($Thumbprint -replace '\s', '').ToUpperInvariant()
+  if ($normalizedThumbprint -notmatch '^[0-9A-F]{40,64}$') {
+    throw 'SigningThumbprint debe ser el thumbprint explícito del certificado de firma.'
+  }
+  $timestamp = ConvertTo-HttpsTimestampUrl -Value $TimestampUrl -Name 'TimestampUrl'
+  $certificates = @(Get-ChildItem -Path Cert:\CurrentUser\My, Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -and $_.Thumbprint.Replace(' ', '').ToUpperInvariant() -eq $normalizedThumbprint })
+  if ($certificates.Count -ne 1) {
+    throw 'No se encontró exactamente un certificado local que coincida con SigningThumbprint.'
+  }
+  $signature = Set-AuthenticodeSignature -FilePath $Path -Certificate $certificates[0] -TimestampServer $timestamp -HashAlgorithm SHA256
+  if ($signature.Status -ne 'Valid') { throw "La firma del instalador no fue válida: $($signature.Status)" }
+  $verified = Get-AuthenticodeSignature -FilePath $Path
+  if ($verified.Status -ne 'Valid' -or -not $verified.SignerCertificate -or $verified.SignerCertificate.Thumbprint.Replace(' ', '').ToUpperInvariant() -ne $normalizedThumbprint) {
+    throw 'La verificación Authenticode no coincide con el thumbprint solicitado.'
+  }
+  if (-not $verified.TimeStamperCertificate) { throw 'La firma Authenticode no contiene timestamp verificable.' }
+  return $verified
+}
+
+$deploymentOrigin = ConvertTo-HttpsOrigin -Value $DeploymentOrigin -Name 'DeploymentOrigin'
+if ($SigningMode -eq 'Authenticode') {
+  [void](ConvertTo-HttpsTimestampUrl -Value $TimestampUrl -Name 'TimestampUrl')
+  if ([string]::IsNullOrWhiteSpace($SigningThumbprint)) { throw 'SigningThumbprint es obligatorio para SigningMode Authenticode.' }
+}
 
 if (-not (Test-Path $SourceRoot)) {
   throw "No existe SourceRoot: $SourceRoot"
@@ -13,6 +127,7 @@ if (-not (Test-Path $SourceRoot)) {
 
 $source = (Resolve-Path $SourceRoot).Path
 $nodePath = (Get-Command node -ErrorAction Stop).Source
+$mtExe = Resolve-MtExe -Value $MtExePath
 $root = New-Item -ItemType Directory -Path $OutputDir -Force | Select-Object -ExpandProperty FullName
 $payload = Join-Path $root 'payload'
 if (Test-Path $payload) {
@@ -55,18 +170,39 @@ $packageVersion = (Get-Content -Path (Join-Path $source 'package.json') -Raw | C
 Set-Content -Path (Join-Path $payload 'package-version.txt') -Value $packageVersion -Encoding ASCII
 
 $launcher = Join-Path $source 'installer-launcher.js'
-Copy-Item -Path $launcher -Destination $payload -Force
+
+$payloadManifest = Get-PayloadManifest -PayloadRoot $payload -Origin $deploymentOrigin
+$manifestJson = $payloadManifest | ConvertTo-Json -Depth 6 -Compress
+$launcherTemplate = Get-Content -LiteralPath $launcher -Raw
+$marker = '/*__SESSION_HUB_PAYLOAD_MANIFEST__*/ null'
+$markerFirst = $launcherTemplate.IndexOf($marker, [StringComparison]::Ordinal)
+$markerLast = $launcherTemplate.LastIndexOf($marker, [StringComparison]::Ordinal)
+if ($markerFirst -lt 0 -or $markerFirst -ne $markerLast) {
+  throw 'installer-launcher.js no contiene exactamente un marcador de manifiesto embebido.'
+}
+$embeddedLauncher = Join-Path $root 'installer-launcher.embedded.js'
+[IO.File]::WriteAllText($embeddedLauncher, $launcherTemplate.Replace($marker, $manifestJson), (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "Empaquetando installer.exe..."
-npx --yes pkg (Join-Path $source 'installer-launcher.js') --targets node18-win-x64 --output $installerExe
+npx --yes pkg $embeddedLauncher --targets node18-win-x64 --output $installerExe
 if (-not (Test-Path $installerExe)) {
   throw "No se pudo generar $installerExe"
+}
+Embed-RequireAdministratorManifest -Path $installerExe -MtExe $mtExe
+
+if ($SigningMode -eq 'Authenticode') {
+  $verified = Sign-AndVerifyInstaller -Path $installerExe -Thumbprint $SigningThumbprint -TimestampUrl $TimestampUrl
+  Write-Host "Authenticode válido: thumbprint $($verified.SignerCertificate.Thumbprint) con timestamp."
+} else {
+  Write-Warning 'UNSIGNED_QA: ejecutable generado sin Authenticode; no es apto para despliegue.'
 }
 
 Write-Host "Instalador generado:"
 Write-Host ("  Ejecutable: {0}" -f $installerExe)
 Write-Host ("  Payload  : {0}" -f $payload)
 Write-Host ("  Version  : {0}" -f $packageVersion)
+Write-Host "Build QA sin firma: -DeploymentOrigin https://deploy.example -MtExePath C:\SDK\bin\x64\mt.exe -SigningMode UnsignedQA"
+Write-Host "Build release: -DeploymentOrigin https://deploy.example -MtExePath C:\SDK\bin\x64\mt.exe -SigningMode Authenticode -SigningThumbprint <thumbprint> -TimestampUrl https://timestamp.example/rfc3161"
 Write-Host "Uso sugerido:"
 Write-Host "  $installerExe --base-url <direccion-del-servidor> --manifest-url <direccion-del-manifest>"
 Write-Host "  (el nombre del puesto es el nombre de la PC y el lector se detecta solo; --keep-host-id, --host-id, --serial-port y --reader-usb-id son excepciones explicitas)"
