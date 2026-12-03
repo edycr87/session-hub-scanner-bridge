@@ -1,5 +1,6 @@
 param(
-  [string]$Root = $PSScriptRoot
+  [string]$Root = $PSScriptRoot,
+  [switch]$AsJson
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,28 +15,19 @@ $js = @'
 (async () => {
   try {
     const { SerialPort } = require('serialport');
+    const { readSerialIdentity } = require('./scanner-reader-identity');
     const ports = await SerialPort.list();
     const items = (ports || []).map((port) => {
       const candidate = port || {};
-      const path = candidate.path || candidate.comName || '';
-      const manufacturer = candidate.manufacturer || '';
-      const serialNumber = candidate.serialNumber || '';
-      const pnpId = candidate.pnpId || '';
-      const vendorId = candidate.vendorId || '';
-      const productId = candidate.productId || '';
-      const usbId = vendorId && productId ? `${vendorId}:${productId}` : '';
-      const deviceId = [serialNumber, pnpId, usbId]
-        .filter((value) => value && `${value}`.trim())
-        .map((value) => `${value}`.trim())
-        .find(Boolean) || path;
+      const { path, serial, pnp, usb, device } = readSerialIdentity(candidate);
 
       return {
         path,
-        manufacturer,
-        serial_number: serialNumber,
-        pnp_id: pnpId,
-        usb_id: `${vendorId}:${productId}`.replace(/^:|:$/g, ''),
-        device_id: deviceId,
+        manufacturer: candidate.manufacturer || '',
+        serial_number: serial,
+        pnp_id: pnp,
+        usb_id: usb,
+        device_id: device,
         description: candidate.friendlyName || candidate.description || ''
       };
     }).filter((item) => item.path);
@@ -61,6 +53,10 @@ try {
 $data = $json | ConvertFrom-Json
 if ($null -eq $data -or $null -eq $data.items) {
   throw 'No se pudo obtener items seriales.'
+}
+if ($AsJson) {
+  Write-Output $json
+  return
 }
 
 if ($data.items.Count -eq 0) {

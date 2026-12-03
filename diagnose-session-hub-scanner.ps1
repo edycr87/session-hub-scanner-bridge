@@ -346,17 +346,21 @@ foreach ($scope in @('Machine', 'User')) {
 }
 $facts.env = $envFacts
 
-$ports = @()
-foreach ($port in @(Get-CimInstance Win32_SerialPort -ErrorAction SilentlyContinue)) {
-  $ports += [ordered]@{ device_id = [string]$port.DeviceID; name = [string]$port.Name; pnp_device_id = [string]$port.PNPDeviceID; is_bluetooth = ([string]$port.PNPDeviceID -match 'BTHENUM' -or [string]$port.Name -match 'Bluetooth') }
+try {
+  $inventory = & (Join-Path $PSScriptRoot 'discover-session-hub-readers.ps1') -Root $PSScriptRoot -AsJson | ConvertFrom-Json
+  $facts.serial_ports = @($inventory.items | ForEach-Object {
+    [ordered]@{
+      device_id = [string]$_.path
+      canonical_device_id = [string]$_.device_id
+      name = [string]$_.description
+      pnp_device_id = [string]$_.pnp_id
+      is_bluetooth = ([string]$_.pnp_id -match 'BTHENUM' -or [string]$_.description -match 'Bluetooth')
+    }
+  })
+} catch {
+  $facts.serial_ports = @()
+  $facts.serial_ports_error = 'SERIAL_INVENTORY_UNAVAILABLE'
 }
-foreach ($pnp in @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\(COM\d+\)' })) {
-  $com = [regex]::Match([string]$pnp.Name, '\((COM\d+)\)').Groups[1].Value
-  if (-not ($ports | Where-Object { $_.device_id -eq $com })) {
-    $ports += [ordered]@{ device_id = $com; name = [string]$pnp.Name; pnp_device_id = [string]$pnp.PNPDeviceID; is_bluetooth = ([string]$pnp.PNPDeviceID -match 'BTHENUM') }
-  }
-}
-$facts.serial_ports = $ports
 
 $roots = @()
 foreach ($key in @($rootSources.Keys | Sort-Object)) {

@@ -10,11 +10,12 @@ const source = /\$js = @'\r?\n([\s\S]+?)\r?\n'@/.exec(script)[1];
 async function discover(ports) {
   let json;
   const console = { log: (value) => { json = value; }, error: (message) => assert.fail(message) };
-  const require = (name) => {
+  const requireFixture = (name) => {
+    if (name === "./scanner-reader-identity") return require("../scanner-reader-identity");
     assert.equal(name, "serialport");
     return { SerialPort: { list: async () => ports } };
   };
-  await vm.runInNewContext(source, { console, require, process: { exit: (code) => assert.fail(`unexpected exit ${code}`) } });
+  await vm.runInNewContext(source, { console, require: requireFixture, process: { exit: (code) => assert.fail(`unexpected exit ${code}`) } });
   return JSON.parse(json).items;
 }
 
@@ -26,7 +27,7 @@ test("discovery uses serialport 12 and preserves different reader identities", a
     { manufacturer: "entry without a port" },
   ];
   assert.deepEqual((await discover(ports)).map(({ path, device_id, usb_id }) => [path, device_id, usb_id]), [
-    ["COM4", "reader-1", "1234:5678"],
+    ["COM4", "1234:5678/reader-1", "1234:5678"],
     ["COM7", "reader-2", ""],
     ["COM8", "COM8", ""],
   ]);
@@ -55,6 +56,7 @@ test("Windows executes the packaged discovery without a PATH Node", { skip: proc
     }
     const scriptFile = path.join(dir, "discover-session-hub-readers.ps1");
     fs.copyFileSync(path.join(__dirname, "../discover-session-hub-readers.ps1"), scriptFile);
+    fs.copyFileSync(path.join(__dirname, "../scanner-reader-identity.js"), path.join(dir, "scanner-reader-identity.js"));
     const fixture = path.join(dir, "node_modules", "serialport");
     fs.mkdirSync(fixture, { recursive: true });
     fs.writeFileSync(path.join(fixture, "index.js"), 'exports.SerialPort = { list: async () => [{ path: "COM9", serialNumber: "fixture-reader" }] };');

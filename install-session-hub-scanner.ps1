@@ -243,8 +243,10 @@ function Get-BridgePackageVersion {
 function Get-InstallerPayloadKind {
   param([string]$Root)
 
+  $hasBridge = (Test-Path -LiteralPath (Join-Path $Root 'bridge.js') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $Root 'scanner-reader-identity.js') -PathType Leaf)
   if ((Test-Path -LiteralPath (Join-Path $Root 'node.exe') -PathType Leaf) -and
-      (Test-Path -LiteralPath (Join-Path $Root 'bridge.js') -PathType Leaf) -and
+      $hasBridge -and
       (Test-Path -LiteralPath (Join-Path $Root 'node_modules') -PathType Container)) {
     return 'portable'
   }
@@ -253,7 +255,7 @@ function Get-InstallerPayloadKind {
   }
   if ((Test-Path -LiteralPath (Join-Path $Root 'package-lock.json') -PathType Leaf) -and
       (Test-Path -LiteralPath (Join-Path $Root 'package.json') -PathType Leaf) -and
-      (Test-Path -LiteralPath (Join-Path $Root 'bridge.js') -PathType Leaf) -and
+      $hasBridge -and
       (Get-Command npm -ErrorAction SilentlyContinue)) {
     return 'source'
   }

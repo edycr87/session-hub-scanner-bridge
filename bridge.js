@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const { readSerialIdentity, serialPath: getPath } = require("./scanner-reader-identity");
 
 function log(label, payload) {
   console.log(
@@ -65,31 +66,6 @@ function scanId() {
 }
 function normalize(value) {
   return String(value).replace(/\r/g, "").trim();
-}
-function getPath(port) {
-  return typeof port === "string"
-    ? port
-    : port &&
-        (port.path ||
-          port.comName ||
-          port.com_name ||
-          port.portName ||
-          port.name);
-}
-function candidate(port, includeAliases = false) {
-  const serial = String(port.serialNumber || "").trim();
-  const pnp = String(port.pnpId || "").trim();
-  const usb = (
-    String(port.vendorId || "") +
-    ":" +
-    String(port.productId || "")
-  ).replace(/^:|:$/g, "");
-  const item = {
-    path: getPath(port),
-    device: serial || pnp || usb || String(getPath(port) || "").toLowerCase(),
-  };
-  if (includeAliases) item.aliases = [serial, pnp, usb, item.device].filter(Boolean);
-  return item;
 }
 function same(a, b) {
   return (
@@ -1022,9 +998,9 @@ function ack(payload) {
   else fail(scan, reason || "ack_rejected");
 }
 async function choose(reader, ports) {
-  const candidates = ports.map((port) => candidate(port, true)).filter((item) => item.path);
+  const candidates = ports.map(readSerialIdentity).filter((item) => item.path);
   const nonBluetooth = candidates.filter(
-    (item) => !/BTHENUM|Bluetooth/i.test(item.device),
+    (item) => !/BTHENUM|Bluetooth/i.test(item.pnp || item.device),
   );
   const usable = nonBluetooth.length ? nonBluetooth : candidates;
   if (reader.legacy && !reader.serial_port && !reader.scanner_device_id) {
@@ -1171,7 +1147,10 @@ async function startReader(reader) {
       reader_id: reader.reader_id,
       requested_port: reader.serial_port || null,
       requested_device_id: reader.scanner_device_id || null,
-      available: ports.map((port) => candidate(port)),
+      available: ports.map((port) => {
+        const { path, device } = readSerialIdentity(port);
+        return { path, device };
+      }),
     });
     if (!selected)
       throw new Error(

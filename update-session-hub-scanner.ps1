@@ -57,6 +57,7 @@ $ProtectedNames = @(
 )
 $RequiredPackageFiles = @(
   'bridge.js',
+  'scanner-reader-identity.js',
   'node.exe',
   'package.json',
   'package-version.txt',
@@ -68,6 +69,7 @@ $RequiredPackageFiles = @(
 # Payload names known from packages built before the inventory existed.
 $LegacyManagedNames = @(
   'bridge.js',
+  'scanner-reader-identity.js',
   'README.md',
   'package.json',
   'package-lock.json',

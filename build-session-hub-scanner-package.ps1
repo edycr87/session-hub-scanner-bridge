@@ -43,6 +43,7 @@ try {
 
   $items = @(
     'bridge.js',
+    'scanner-reader-identity.js',
     'README.md',
     'package.json',
     'package-lock.json',
