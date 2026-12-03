@@ -61,6 +61,59 @@ test("install without parameters derives the station from the hostname, writes n
   assert.match(result.stderr, /Falta --base-url/);
 });
 
+test("reinstall checks the source before stopping tasks and copies only from another directory", () => {
+  const prepareAt = installer.indexOf("$sourceRoot = (Get-Item -LiteralPath $PSScriptRoot)");
+  const payloadAt = installer.indexOf("$payloadKind = Get-InstallerPayloadKind -Root $sourceRoot");
+  const stopAt = installer.indexOf("Invoke-Runner -Mode 'stop-task'");
+  assert.ok(prepareAt > 0 && payloadAt > prepareAt && stopAt > payloadAt);
+  assert.match(installer, /if \(-not \$inPlace\) \{\s+Get-ChildItem -LiteralPath \$sourceRoot[^\n]+\n\s+Copy-Item -LiteralPath/);
+});
+
+test("Windows reinstall from its installed directory skips the copy and an incomplete package stops nothing", { skip: process.platform !== "win32" }, () => {
+  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "scanner reinstall "));
+  try {
+    const script = path.join(directory, "check.ps1");
+    fs.writeFileSync(script, String.raw`
+$ErrorActionPreference = 'Stop'
+$body = Get-Content -LiteralPath $env:SCANNER_INSTALLER_TEST_SOURCE -Raw
+$start = $body.IndexOf('$sourceRoot = (Get-Item -LiteralPath $PSScriptRoot)')
+$end = $body.IndexOf('# Only an explicit name or COM pin', $start)
+if ($start -lt 0 -or $end -lt 0) { throw 'Installer staging block not found.' }
+$stage = [scriptblock]::Create('$PSScriptRoot = $root' + [Environment]::NewLine + $body.Substring($start, $end - $start))
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+$kind = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-InstallerPayloadKind' }, $true)
+$version = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-BridgePackageVersion' }, $true)
+. ([scriptblock]::Create($kind.Extent.Text))
+. ([scriptblock]::Create($version.Extent.Text))
+$root = $PSScriptRoot
+$runner = Join-Path $root 'run-session-hub-bridge.ps1'
+$config = @{ InstallRoot = ($root + '\.\'); TaskName = 'bridge'; TrayTaskName = 'tray' }
+$script:stopped = 0
+function Invoke-Runner { param($Mode, $RunnerPath, $Cfg) $script:stopped++ }
+function Get-CimInstance { param($ClassName) }
+function Copy-Item { throw 'Copying onto the installed package would fail.' }
+foreach ($file in @('node.exe', 'bridge.js')) { New-Item -ItemType File -Path (Join-Path $root $file) | Out-Null }
+New-Item -ItemType Directory -Path (Join-Path $root 'node_modules') | Out-Null
+& $stage
+if ($script:stopped -ne 2) { throw 'Valid in-place reinstall did not reach the service reconfiguration.' }
+Remove-Item -LiteralPath (Join-Path $root 'node.exe')
+$script:stopped = 0
+$invalid = $false
+try { & $stage } catch { $invalid = $_.Exception.Message -match 'runtime instalable' }
+if (-not $invalid -or $script:stopped -ne 0) { throw 'Invalid package was not rejected before the service stop.' }
+`);
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script], {
+      env: { ...process.env, SCANNER_INSTALLER_TEST_SOURCE: path.join(root, "install-session-hub-scanner.ps1") },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.error?.message || result.stderr || result.stdout);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("the .exe launcher reuses the explicitly saved server address in a reinstall, never a default, and errors clearly with none", () => {
   const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "launcher-"));
   try {

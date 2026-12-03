@@ -240,6 +240,26 @@ function Get-BridgePackageVersion {
   return '0.0.0'
 }
 
+function Get-InstallerPayloadKind {
+  param([string]$Root)
+
+  if ((Test-Path -LiteralPath (Join-Path $Root 'node.exe') -PathType Leaf) -and
+      (Test-Path -LiteralPath (Join-Path $Root 'bridge.js') -PathType Leaf) -and
+      (Test-Path -LiteralPath (Join-Path $Root 'node_modules') -PathType Container)) {
+    return 'portable'
+  }
+  if (Test-Path -LiteralPath (Join-Path $Root 'session-hub-scanner-bridge.exe') -PathType Leaf) {
+    return 'executable'
+  }
+  if ((Test-Path -LiteralPath (Join-Path $Root 'package-lock.json') -PathType Leaf) -and
+      (Test-Path -LiteralPath (Join-Path $Root 'package.json') -PathType Leaf) -and
+      (Test-Path -LiteralPath (Join-Path $Root 'bridge.js') -PathType Leaf) -and
+      (Get-Command npm -ErrorAction SilentlyContinue)) {
+    return 'source'
+  }
+  throw "No se encontró runtime instalable en $Root"
+}
+
 # The station name is the hostname of the PC. Same rules as bridge.js
 # (normalizeHostId): lower case, no accents, [a-z0-9-], repeated '-' collapsed,
 # no '-' at the ends, at most 40 characters.
@@ -647,11 +667,23 @@ Assert-ServerAddress -Cfg $config
 Write-Host "Puesto: $($config.HostId) (origen: $($config.HostIdSource)) | Nombre visible: $($config.DisplayName)"
 Invoke-InstallPreflight -Cfg $config
 
-# The runner resolves -Root first and fails if the folder does not exist (a
-# clean install, or a folder just set aside). Without a folder there is nothing
-# of ours to stop here. -Root is always passed: the runner's own default points
-# to another folder.
-if (Test-Path -LiteralPath $config.InstallRoot) {
+$sourceRoot = (Get-Item -LiteralPath $PSScriptRoot).FullName.TrimEnd('\', '/')
+$config.InstallRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($config.InstallRoot))
+$installPath = $config.InstallRoot.TrimEnd('\', '/')
+$inPlace = [string]::Equals($sourceRoot, $installPath, [StringComparison]::OrdinalIgnoreCase)
+if ($installPath.StartsWith($sourceRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+  throw 'El destino no puede quedar dentro de la carpeta del paquete.'
+}
+if (Test-Path -LiteralPath $config.InstallRoot -PathType Leaf) {
+  throw 'La ruta de instalación debe ser una carpeta.'
+}
+$payloadKind = Get-InstallerPayloadKind -Root $sourceRoot
+$packageVersion = Get-BridgePackageVersion -SourcePath $sourceRoot
+if ($inPlace -and $payloadKind -eq 'source') {
+  throw 'Para reinstalar desde la carpeta activa se necesita un paquete con runtime incluido.'
+}
+
+if (Test-Path -LiteralPath $config.InstallRoot -PathType Container) {
   try {
     Invoke-Runner -Mode 'stop-tray-task' -RunnerPath $runner -Cfg @{
       TrayTaskName = $config.TrayTaskName
@@ -688,27 +720,30 @@ try {
   # ignore lock/permission errors while stopping installed processes
 }
 
-if (-not (Test-Path $config.InstallRoot)) {
+if (-not (Test-Path -LiteralPath $config.InstallRoot -PathType Container)) {
   New-Item -ItemType Directory -Path $config.InstallRoot -Force | Out-Null
 }
 
 $protectedInstallNames = @('scanner-bridge-config.json', 'installed-version.txt', 'bridge-state.json', 'update-drain.request', 'update-status.json', 'update.lock', '.ota', 'reader-identity.json', 'installation-id.json', 'ui')
-Get-ChildItem -Path $PSScriptRoot -Force | Where-Object { $protectedInstallNames -notcontains $_.Name } | ForEach-Object {
-  Copy-Item -Path $_.FullName -Destination $config.InstallRoot -Recurse -Force
+if (-not $inPlace) {
+  Get-ChildItem -LiteralPath $sourceRoot -Force | Where-Object { $protectedInstallNames -notcontains $_.Name } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $config.InstallRoot -Recurse -Force
+  }
 }
 
-$packageVersion = Get-BridgePackageVersion -SourcePath $PSScriptRoot
-
-Set-Location $config.InstallRoot
-if ((Test-Path 'node.exe') -and (Test-Path 'bridge.js') -and (Test-Path 'node_modules')) {
+if ($payloadKind -eq 'portable') {
   Write-Host "Runtime self-contained detectado: node.exe portable + node_modules"
-} elseif (Test-Path 'session-hub-scanner-bridge.exe') {
+} elseif ($payloadKind -eq 'executable') {
   Write-Host "Runtime self-contained detectado: session-hub-scanner-bridge.exe"
-} elseif ((Test-Path 'package-lock.json') -and (Test-Path 'package.json')) {
-  Write-Host "Instalando dependencias npm..."
-  npm ci
 } else {
-  throw "No se encontró runtime instalable en $($config.InstallRoot)"
+  Write-Host "Instalando dependencias npm..."
+  Push-Location -LiteralPath $config.InstallRoot
+  try {
+    npm ci
+    if ($LASTEXITCODE -ne 0) { throw "No se pudieron instalar dependencias npm (codigo $LASTEXITCODE)." }
+  } finally {
+    Pop-Location
+  }
 }
 
 # Only an explicit name or COM pin is baked into the scheduled tasks; the
