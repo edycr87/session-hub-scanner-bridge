@@ -161,7 +161,17 @@ function Read-JsonFile {
 
 function Get-FileSha256 {
   param([Parameter(Mandatory = $true)][string]$Path)
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  $file = [IO.File]::OpenRead($Path)
+  try {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+      return [BitConverter]::ToString($hash.ComputeHash($file)).Replace('-', '').ToLowerInvariant()
+    } finally {
+      $hash.Dispose()
+    }
+  } finally {
+    $file.Dispose()
+  }
 }
 
 function ConvertTo-UtcDate {
@@ -1136,7 +1146,8 @@ function Resume-PendingReaderReconfiguration {
       }
       if (@(Get-RunningBridgeProcessIds).Count -ne 0) { return $true }
       if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $journal.candidate_sha256) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
-      Copy-Item -LiteralPath $readerBackupPath -Destination $readerStagePath -Force
+      if (Test-Path -LiteralPath $readerStagePath) { Remove-Item -LiteralPath $readerStagePath -Force }
+      [IO.File]::WriteAllBytes($readerStagePath, [IO.File]::ReadAllBytes($readerBackupPath))
       [IO.File]::Replace($readerStagePath, $resolvedConfigPath, $null)
     }
     if ((Get-FileSha256 -Path $resolvedConfigPath) -ne $journal.before_sha256) { throw 'READER_RECONFIGURATION_RESTORE_MISMATCH' }
@@ -1167,8 +1178,10 @@ function Invoke-ReaderReconfiguration {
   if ($task.Count -ne 1 -or $task[0].State -eq 'Disabled' -or $task[0].Actions.Arguments -match '(?i)(?:^|\s)-ReadersJson(?:\s|$)') { throw 'READER_RECONFIGURATION_TASK_INVALID' }
   if (@(Get-RunningBridgeProcessIds).Count -gt 1) { throw 'READER_RECONFIGURATION_DUPLICATE_BRIDGE' }
   $before = Get-FileSha256 -Path $resolvedConfigPath
-  Remove-Item -LiteralPath $readerStagePath -Force -ErrorAction SilentlyContinue
-  Copy-Item -LiteralPath $resolvedConfigPath -Destination $readerBackupPath -Force
+  foreach ($path in @($readerBackupPath, $readerStagePath)) {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+  }
+  [IO.File]::WriteAllBytes($readerBackupPath, [IO.File]::ReadAllBytes($resolvedConfigPath))
   if ((Get-FileSha256 -Path $readerBackupPath) -ne $before) { throw 'READER_RECONFIGURATION_CONFIG_CHANGED' }
   $report = $ReaderAssignments | & $node $helper '--stage' $readerBackupPath $readerStagePath | Out-String
   $planExitCode = $LASTEXITCODE

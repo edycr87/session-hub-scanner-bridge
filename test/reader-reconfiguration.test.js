@@ -97,7 +97,7 @@ function Get-InstalledVersion { return '1.3.1' }
 function Set-BridgeTaskEnabled { param($Enabled) $script:enabled = $Enabled }
 function Wait-BridgeDrainWithBackoff {
   param($Attempts, $Why)
-  if ($script:operation -eq 'busy') { return $false }
+  if ($script:operation -in @('busy','recovery-deferred')) { return $false }
   $script:running = $false
   return $true
 }
@@ -109,16 +109,33 @@ function Wait-ReaderReconfiguration {
 }
 function Wait-BridgeHealthy { param($ExpectedVersion, $StartedAfterUtc, $BaselineOpenReaders, $TimeoutSeconds) return @{ ok = $true } }
 $observedError = ''
-try { Invoke-ReaderReconfiguration } catch { $observedError = $_.Exception.Message }
+if ($script:operation -eq 'recovery') {
+  [IO.File]::WriteAllBytes($readerBackupPath, [IO.File]::ReadAllBytes($resolvedConfigPath))
+  Write-DurableText -Path $resolvedConfigPath -Text '{"readers_json":"[{\"reader_id\":\"changed\"}]"}'
+  Write-JsonDurable -Path $readerJournalPath -Value @{
+    before_sha256 = (Get-FileSha256 -Path $readerBackupPath)
+    candidate_sha256 = (Get-FileSha256 -Path $resolvedConfigPath)
+    baseline_open_readers = @()
+  }
+  $script:operation = 'recovery-deferred'
+  if (-not (Resume-PendingReaderReconfiguration) -or -not $script:running -or -not $script:enabled -or -not (Test-Path $readerJournalPath)) {
+    throw 'Recovery stopped a bridge with pending scans or removed its journal.'
+  }
+  $script:operation = 'recovery'
+  if (Resume-PendingReaderReconfiguration) { throw 'Recoverable journal was deferred despite a clean drain.' }
+} else {
+  try { Invoke-ReaderReconfiguration } catch { $observedError = $_.Exception.Message }
+}
 $expectedError = switch ($script:operation) { 'busy' { 'READER_RECONFIGURATION_WAITING_FOR_ACKS' } 'rollback' { 'SCANNER_AUTH_INVALID' } default { '' } }
 if ($observedError -ne $expectedError -or -not $script:running -or -not $script:enabled -or (Test-Path $readerJournalPath)) {
   throw "Incorrect transaction result for $script:operation (error=$observedError)."
 }
 `);
-    for (const operation of ["success", "busy", "rollback"]) {
+    for (const operation of ["success", "busy", "rollback", "recovery"]) {
       fs.writeFileSync(config, previous);
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"));
       const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], {
-        env: { ...process.env, SCANNER_TEST_OTA_SOURCE: path.join(root, "update-session-hub-scanner.ps1"), SCANNER_TEST_OPERATION: operation },
+        env: { ...env, SCANNER_TEST_OTA_SOURCE: path.join(root, "update-session-hub-scanner.ps1"), SCANNER_TEST_OPERATION: operation },
         encoding: "utf8",
         timeout: 30000,
       });
