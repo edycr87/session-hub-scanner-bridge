@@ -272,7 +272,7 @@ test("current reviewed bridge hash is recognized; missing COM does not diagnose 
   installed.files[0].sha256 = bridgeHash;
   const result = diag.evaluate(facts({ roots: [installed], serial_ports: [] }), { context: "ota" });
   assert.equal(result.verdict, "PASS");
-  assert.ok(result.identified[0].source.includes("1.3.0"));
+  assert.ok(result.identified[0].source.includes(require("../package.json").version));
 });
 
 test("unattributable scanner tasks block before any task overwrite", () => {
