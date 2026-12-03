@@ -58,6 +58,7 @@ function Assert-Administrator {
 Assert-Administrator
 $script:PreservedOptionalConfig = @{}
 $script:PreservedEnrollmentHost = ''
+$script:PreservedCredentialBaseUrl = $null
 
 if ($Enroll -and ($ArchiveLegacy -or $PlanOnly -or $ReconfigureReaders -or $SharedSecret -or $args.Count)) {
   throw 'El enrolamiento se ejecuta por separado de la migración, la reconfiguración y la clave compartida.'
@@ -468,6 +469,28 @@ function Merge-PreservedConfig {
     }
   }
   if ($script:PreservedOptionalConfig.enrollment_credential) { $script:PreservedEnrollmentHost = [string]$stored.host_id }
+  if ($stored.shared_secret -or $script:PreservedOptionalConfig.enrollment_credential) {
+    $script:PreservedCredentialBaseUrl = [string]$stored.base_url
+  }
+}
+
+function Assert-PreservedCredentialServer {
+  param([hashtable]$Cfg, [AllowEmptyString()][string]$StoredBaseUrl)
+  try {
+    $stored = [Uri]$StoredBaseUrl
+    $requested = [Uri]$Cfg.BaseUrl
+    foreach ($address in @($stored, $requested)) {
+      if (-not $address.IsAbsoluteUri -or $address.Scheme -notin @('http', 'https') -or $address.UserInfo -or $address.Query -or $address.Fragment) {
+        throw 'SCANNER_CREDENTIAL_SERVER_CHANGED'
+      }
+    }
+    if ($stored.AbsoluteUri.TrimEnd('/') -cne $requested.AbsoluteUri.TrimEnd('/')) {
+      throw 'SCANNER_CREDENTIAL_SERVER_CHANGED'
+    }
+  } catch {
+    throw 'SCANNER_CREDENTIAL_SERVER_CHANGED'
+  }
+  $Cfg.BaseUrl = $StoredBaseUrl
 }
 
 function Get-PlannedReaders {
@@ -952,6 +975,9 @@ if ($ArchiveLegacy -or $PlanOnly) {
 Merge-PreservedConfig -Cfg $config -InstallPath $config.InstallRoot
 Resolve-StationIdentity -Cfg $config
 Assert-ServerAddress -Cfg $config
+if ($null -ne $script:PreservedCredentialBaseUrl -and ($Enroll -or $script:PreservedOptionalConfig.enrollment_credential)) {
+  Assert-PreservedCredentialServer -Cfg $config -StoredBaseUrl $script:PreservedCredentialBaseUrl
+}
 if ($script:PreservedEnrollmentHost -and $script:PreservedEnrollmentHost -cne $config.HostId) {
   throw 'SCANNER_ENROLLMENT_HOST_CHANGED'
 }
@@ -986,7 +1012,7 @@ if ($inPlace -and $payloadKind -eq 'source') {
 }
 
 $pendingEnrollment = $null
-if ($Enroll -and -not $script:PreservedOptionalConfig.enrollment_credential) {
+if ($Enroll -and -not $script:PreservedOptionalConfig.enrollment_credential -and -not $config.SharedSecret) {
   $pendingEnrollment = Prepare-ScannerEnrollment -Cfg $config -SourceRoot $sourceRoot
 }
 

@@ -279,8 +279,30 @@ test("enrollment opens a GUI before stopping the bridge and records identity bef
   assert.match(exchange, /Set-PrivateScannerPath -Path \$scratch -Directory[\s\S]+\$request \| & \$node[\s\S]+'--exchange-to-file'/);
   assert.doesNotMatch(exchange, /Write-Host.*(code|credential|receipt)/i);
   assert.ok(installer.indexOf("$pendingEnrollment = Prepare-ScannerEnrollment") < installer.indexOf("Invoke-Runner -Mode 'stop-task'"));
+  assert.match(installer, /if \(\$Enroll -and -not \$script:PreservedOptionalConfig\.enrollment_credential -and -not \$config\.SharedSecret\)/);
+  assert.match(installer, /Assert-PreservedCredentialServer -Cfg \$config -StoredBaseUrl \$script:PreservedCredentialBaseUrl[\s\S]+\$pendingEnrollment = Prepare-ScannerEnrollment/);
   assert.match(installer, /Save-ScannerInstallationIdentity -InstallPath \$config\.InstallRoot -InstallationId \$pendingEnrollment\.installationId[\s\S]+Write-BridgeConfig -Cfg \$config/);
   assert.match(launcher, /if \(toBoolean\(args\.enroll, false\)\)[\s\S]+installArgs\.push\("-Enroll"\)/);
+});
+
+test("Windows reinstall preserves the saved URL and refuses credential transfer to another server", { skip: process.platform !== "win32" }, () => {
+  const program = `${fn(installer, "Assert-PreservedCredentialServer")}
+$ErrorActionPreference = 'Stop'
+$stored = 'https://scanner.example.test/'
+$good = @{ BaseUrl = 'https://scanner.example.test' }
+Assert-PreservedCredentialServer -Cfg $good -StoredBaseUrl $stored
+if ($good.BaseUrl -cne $stored) { throw 'Saved URL was rewritten.' }
+foreach ($replacement in @('https://other.example.test', 'http://scanner.example.test', 'https://scanner.example.test/other')) {
+  $cfg = @{ BaseUrl = $replacement }
+  $rejected = $false
+  try { Assert-PreservedCredentialServer -Cfg $cfg -StoredBaseUrl $stored } catch {
+    $rejected = $_.Exception.Message -eq 'SCANNER_CREDENTIAL_SERVER_CHANGED'
+  }
+  if (-not $rejected) { throw 'Other URL was accepted.' }
+}`;
+  const encoded = Buffer.from(program, "utf16le").toString("base64");
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-EncodedCommand", encoded], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.error?.message || result.stderr || result.stdout);
 });
 
 test("the installer declares the intentional migration to the preflight and protects the reader identity from the copy", () => {
