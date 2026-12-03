@@ -121,6 +121,89 @@ function ack(entry) {
     }),
   );
 }
+
+test("an exact Windows PNP ID can pin a reader even if the port also exposes a serial number", async () => {
+  const pnpId = "USB\\VID_1234&PID_5678\\scanner-instance";
+  const run = await start({
+    readers: [
+      { reader_id: "pinned", serial_port: "COM6", scanner_device_id: pnpId },
+      { reader_id: "other", serial_port: "COM7", scanner_device_id: "RIGHT" },
+    ],
+    ports: [
+      { path: "COM6", serialNumber: "SERIAL-1", pnpId },
+      { path: "COM7", serialNumber: "RIGHT" },
+    ],
+  });
+  try {
+    await eventually(
+      () => run.logs.some((entry) => entry.status === "serial.reader.open" && entry.reader_id === "pinned"),
+      "exact PNP ID alongside serialNumber must open COM6",
+    );
+    run.emit("COM6", "PINNED-SCAN\r\n");
+    await eventually(() => scans(run).length === 1, "pinned reader must send one scan");
+    assert.equal(scans(run)[0].message.payload.reader_id, "pinned");
+    ack(scans(run)[0]);
+  } finally {
+    await run.close();
+  }
+});
+
+test("a shared device alias without an exact port never chooses one reader arbitrarily", async () => {
+  const run = await start({
+    readers: [{ reader_id: "ambiguous", scanner_device_id: "1234:5678" }],
+    ports: [
+      { path: "COM6", serialNumber: "SERIAL-1", vendorId: "1234", productId: "5678" },
+      { path: "COM7", serialNumber: "SERIAL-2", vendorId: "1234", productId: "5678" },
+    ],
+  });
+  try {
+    await eventually(
+      () => run.logs.some((entry) => entry.status === "serial.reader.failed" && entry.reader_id === "ambiguous"),
+      "ambiguous pin must fail closed",
+    );
+    assert.equal(run.logs.some((entry) => entry.status === "serial.reader.open"), false);
+  } finally {
+    await run.close();
+  }
+});
+
+test("manual VID:PID/serial configuration identifies each reader without using COM as identity", async () => {
+  const run = await start({
+    readers: [
+      { reader_id: "first", serial_port: "COM6", scanner_device_id: "1234:5678/ID&A" },
+      { reader_id: "second", serial_port: "COM7", scanner_device_id: "1234:5678/ID&B" },
+    ],
+    ports: [
+      { path: "COM6", serialNumber: "ID&A", vendorId: "1234", productId: "5678" },
+      { path: "COM7", serialNumber: "ID&B", vendorId: "1234", productId: "5678" },
+    ],
+  });
+  try {
+    await eventually(
+      () => run.logs.filter((entry) => entry.status === "serial.reader.open").length === 2,
+      "both composite device identities must open their exact COM ports",
+    );
+    run.emit("COM6", "FIRST-SCAN\r\n");
+    await eventually(() => scans(run).length === 1, "first reader must send a scan");
+    assert.equal(scans(run)[0].message.payload.reader_id, "first");
+    ack(scans(run)[0]);
+    run.emit("COM7", "SECOND-SCAN\r\n");
+    await eventually(() => scans(run).length === 2, "second reader must send a scan");
+    assert.equal(scans(run)[1].message.payload.reader_id, "second");
+    ack(scans(run)[1]);
+    run.closePort("COM6");
+    await eventually(
+      () => run.logs.some((entry) => entry.status === "serial.reader.closed" && entry.reader_id === "first"),
+      "first reader must report its disconnect",
+    );
+    run.emit("COM7", "SECOND-STILL-READS\r\n");
+    await eventually(() => scans(run).length === 3, "second reader must keep working");
+    assert.equal(scans(run)[2].message.payload.reader_id, "second");
+    ack(scans(run)[2]);
+  } finally {
+    await run.close();
+  }
+});
 test("actual bridge isolates fragments, IDs and out-of-order ACKs", async () => {
   const run = await start();
   try {

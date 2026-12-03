@@ -4,6 +4,8 @@ const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const { matchSerialIdentity, readSerialIdentity, serialPath: getPath } = require("./scanner-reader-identity");
+const { enrollmentOrigin, scannerRegistrationCredentials } = require("./scanner-enrollment-client");
 
 function log(label, payload) {
   console.log(
@@ -65,29 +67,6 @@ function scanId() {
 }
 function normalize(value) {
   return String(value).replace(/\r/g, "").trim();
-}
-function getPath(port) {
-  return typeof port === "string"
-    ? port
-    : port &&
-        (port.path ||
-          port.comName ||
-          port.com_name ||
-          port.portName ||
-          port.name);
-}
-function candidate(port) {
-  const serial = String(port.serialNumber || "").trim();
-  const pnp = String(port.pnpId || "").trim();
-  const usb = (
-    String(port.vendorId || "") +
-    ":" +
-    String(port.productId || "")
-  ).replace(/^:|:$/g, "");
-  return {
-    path: getPath(port),
-    device: serial || pnp || usb || String(getPath(port) || "").toLowerCase(),
-  };
 }
 function same(a, b) {
   return (
@@ -237,6 +216,25 @@ function parseUsbId(value) {
     product_id: product,
     serial_number: match[3] ? match[3].trim() : null,
   };
+}
+function parseUsbIdList(value) {
+  if (value === undefined || value === null || String(value).trim() === "")
+    return [];
+  const seen = new Set();
+  return String(value)
+    .split(",")
+    .map((item) => {
+      const parsed = parseUsbId(item);
+      if (!parsed || parsed.serial_number)
+        throw new Error(
+          "auto-reader-usb-ids must be a comma-separated list of vvvv:pppp",
+        );
+      const key = parsed.vendor_id + ":" + parsed.product_id;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      return parsed;
+    })
+    .filter(Boolean);
 }
 function writeJsonAtomic(file, value) {
   const tmp = file + ".tmp-" + process.pid;
@@ -433,6 +431,7 @@ const cfg = {
     process.env.SESSION_HUB_SCANNER_SHARED_SECRET,
     process.env.SESSION_HUB_SCANNER_BRIDGE_SHARED_SECRET,
   ),
+  enrollmentCredential: process.env.SESSION_HUB_SCANNER_ENROLLMENT_CREDENTIAL,
   symbology: first(
     raw.symbology,
     process.env.SESSION_HUB_SCANNER_DEFAULT_SYMBOLOGY,
@@ -467,6 +466,7 @@ const cfg = {
     raw["reader-usb-id"],
     process.env.SESSION_HUB_SCANNER_READER_USB_ID,
   ),
+  autoReaderUsbIds: process.env.SESSION_HUB_SCANNER_AUTO_READER_USB_IDS,
   drainFile: first(
     raw["drain-file"],
     process.env.SESSION_HUB_SCANNER_DRAIN_FILE,
@@ -491,6 +491,19 @@ if (!cfg.displayName) cfg.displayName = cfg.hostId;
 const usbPin = cfg.readerUsbId ? parseUsbId(cfg.readerUsbId) : null;
 if (cfg.readerUsbId && !usbPin)
   throw new Error("reader-usb-id must look like vvvv:pppp or vvvv:pppp/serial");
+// Multi-reader discovery is opt-in and never takes precedence over an existing
+// explicit deployment. The legacy automatic reader remains unchanged unless
+// the allowlist is the only reader configuration.
+const hasManualReaderConfig = Boolean(
+  cfg.readersConfigured || legacy.serial_port || legacy.scanner_device_id || usbPin,
+);
+cfg.autoReaderUsbIds = hasManualReaderConfig
+  ? []
+  : parseUsbIdList(cfg.autoReaderUsbIds);
+cfg.autoMultiReaders = Boolean(
+  cfg.autoReaderUsbIds.length &&
+    !hasManualReaderConfig,
+);
 const siblingOfState = (name) =>
   cfg.stateFile ? path.join(path.dirname(cfg.stateFile), name) : null;
 cfg.identityFile =
@@ -505,38 +518,84 @@ cfg.uiDir =
   first(raw["ui-dir"], process.env.SESSION_HUB_SCANNER_UI_DIR) ||
   siblingOfState("ui");
 cfg.installationId = loadInstallationId(cfg.installationFile);
+if (cfg.enrollmentCredential) enrollmentOrigin(cfg.baseUrl);
+const registrationCredentials = scannerRegistrationCredentials(cfg);
 const endpoint = wsUrl(cfg.baseUrl);
+function newAutoReader(item, identity) {
+  return {
+    ...item,
+    mode: "auto",
+    buffer: "",
+    port: null,
+    activePath: null,
+    activeDevice: null,
+    activeUsb: null,
+    retry: null,
+    autoTimer: null,
+    attempts: 0,
+    state: "waiting",
+    connecting: false,
+    identity: identity || readIdentityFile(cfg.identityFile),
+    pin: identity || (usbPin ? { ...usbPin, source: "user" } : null),
+    candidates: [],
+    pendingChoice: null,
+    lastFailure: null,
+    candidatesSignature: "",
+  };
+}
+function autoMultiReaderId(info) {
+  // A COM name is intentionally absent: the identifier derives only from the
+  // allowlisted USB device identity. Hashing keeps arbitrary serial text out
+  // of the protocol identifier while remaining stable across reconnects.
+  const key = info.vendor_id + ":" + info.product_id + "/" + info.serial_number;
+  return "usb-" + info.vendor_id + "-" + info.product_id + "-" +
+    crypto.createHash("sha256").update(key).digest("hex").slice(0, 20);
+}
+function allowedAutoReader(info) {
+  return cfg.autoReaderUsbIds.some(
+    (entry) =>
+      entry.vendor_id === info.vendor_id && entry.product_id === info.product_id,
+  );
+}
+function autoIdentityKey(info) {
+  return info.vendor_id + ":" + info.product_id + "/" + (info.serial_number || "");
+}
 // Automatic mode: nothing pins the reader (no COM, no device id, no readers
-// list). The agent then finds the USB reader by device identity.
+// list). The legacy agent finds one USB reader by device identity. In the
+// explicit allowlisted multi-reader mode, the map starts empty and readers are
+// added only for unique VID:PID + serial identities.
 const readers = new Map(
-  readerConfig.map((item) => {
+  (cfg.autoMultiReaders ? [] : readerConfig).map((item) => {
     const auto =
       item.legacy && !item.serial_port && !item.scanner_device_id;
     return [
       item.reader_id,
-      {
-        ...item,
-        mode: auto ? "auto" : "pinned",
-        buffer: "",
-        port: null,
-        activePath: null,
-        activeDevice: null,
-        activeUsb: null,
-        retry: null,
-        autoTimer: null,
-        attempts: 0,
-        state: auto ? "waiting" : "pending",
-        connecting: false,
-        identity: auto ? readIdentityFile(cfg.identityFile) : null,
-        pin: auto && usbPin ? { ...usbPin, source: "user" } : null,
-        candidates: [],
-        pendingChoice: null,
-        lastFailure: null,
-        candidatesSignature: "",
-      },
+      auto
+        ? newAutoReader(item)
+        : {
+            ...item,
+            mode: "pinned",
+            buffer: "",
+            port: null,
+            activePath: null,
+            activeDevice: null,
+            activeUsb: null,
+            retry: null,
+            autoTimer: null,
+            attempts: 0,
+            state: "pending",
+            connecting: false,
+            identity: null,
+            pin: null,
+            candidates: [],
+            pendingChoice: null,
+            lastFailure: null,
+            candidatesSignature: "",
+          },
     ];
   }),
 );
+let multiAutoTimer = null;
 let hostState = "ok"; // ok | host_conflict | superseded
 let lastChoice = null;
 let socket;
@@ -588,6 +647,7 @@ function partialInput() {
 function pendingTotal() {
   return queue.length + (inFlight ? 1 : 0);
 }
+let lastRegistrationError = null;
 function writeState(extra) {
   if (!cfg.stateFile) return;
   const snapshot = {
@@ -601,6 +661,7 @@ function writeState(extra) {
     started_at: new Date(startedAtMs).toISOString(),
     updated_at: new Date().toISOString(),
     ws_ready: ready,
+    registration_error: lastRegistrationError,
     registered_once: registeredOnce,
     queue_length: queue.length,
     in_flight: Boolean(inFlight),
@@ -735,6 +796,7 @@ function states(withCandidates) {
       serial_port: reader.activePath || reader.serial_port || null,
       state: reader.state,
     };
+    if (reader.failureCode) out.failure_code = reader.failureCode;
     if (reader.mode !== "auto") return out;
     const device = reader.activeUsb || reader.pin || reader.identity || null;
     out.mode = "auto";
@@ -753,7 +815,7 @@ function capabilitiesSnapshot() {
     bridge: "session_hub_scanner_bridge",
     bridge_version: bridgeVersion,
     input_mode: cfg.inputMode,
-    multi_reader: cfg.readersConfigured,
+    multi_reader: cfg.readersConfigured || cfg.autoMultiReaders,
     capture_mode: "host_owned_scanner",
     claim_via: "mobile_claim_qr",
     handoff_via: "scanner_routed_backend_handoff",
@@ -782,7 +844,7 @@ function register() {
       readers: states(),
     },
     ...(cfg.symbology ? { symbology: cfg.symbology } : {}),
-    ...(cfg.sharedSecret ? { shared_secret: cfg.sharedSecret } : {}),
+    ...registrationCredentials,
   });
 }
 function clearAck(scan) {
@@ -943,9 +1005,9 @@ function ack(payload) {
   else fail(scan, reason || "ack_rejected");
 }
 async function choose(reader, ports) {
-  const candidates = ports.map(candidate).filter((item) => item.path);
+  const candidates = ports.map(readSerialIdentity).filter((item) => item.path);
   const nonBluetooth = candidates.filter(
-    (item) => !/BTHENUM|Bluetooth/i.test(item.device),
+    (item) => !/BTHENUM|Bluetooth/i.test(item.pnp || item.device),
   );
   const usable = nonBluetooth.length ? nonBluetooth : candidates;
   if (reader.legacy && !reader.serial_port && !reader.scanner_device_id) {
@@ -967,14 +1029,7 @@ async function choose(reader, ports) {
     }
     return usable.find((item) => /^COM/i.test(item.path)) || usable[0] || null;
   }
-  return (
-    usable.find(
-      (item) =>
-        (!reader.serial_port || same(item.path, reader.serial_port)) &&
-        (!reader.scanner_device_id ||
-          same(item.device, reader.scanner_device_id)),
-    ) || null
-  );
+  return matchSerialIdentity(usable, reader);
 }
 function scheduleReader(reader, reason) {
   if (stopped || reader.retry) return;
@@ -1003,6 +1058,7 @@ function attachPort(reader, port, portPath, device, usbInfo) {
   reader.state = "open";
   reader.attempts = 0;
   reader.lastFailure = null;
+  reader.failureCode = null;
   markState();
   port.on("data", (chunk) => {
     if (reader.port !== port) return;
@@ -1081,6 +1137,13 @@ function closeReaderPort(reader, reason) {
     } catch (_) {}
   }
 }
+function serialFailureCode(error) {
+  if (error.code === "READER_ID_NO_UNIQUE_MATCH") return error.code;
+  if (/^(EBUSY|EACCES)$/i.test(error.code || "") || /access (?:is )?denied|resource busy|port .*in use/i.test(error.message || "")) {
+    return "SERIAL_PORT_OCCUPIED_OR_DENIED";
+  }
+  return "SERIAL_PORT_OPEN_FAILED";
+}
 async function startReader(reader) {
   if (stopped || reader.port || reader.connecting) return;
   if (reader.mode === "auto") return startAuto(reader);
@@ -1094,16 +1157,17 @@ async function startReader(reader) {
       reader_id: reader.reader_id,
       requested_port: reader.serial_port || null,
       requested_device_id: reader.scanner_device_id || null,
-      available: ports.map(candidate),
+      available: ports.map((port) => {
+        const { path, device } = readSerialIdentity(port);
+        return { path, device };
+      }),
     });
-    if (!selected)
-      throw new Error(
-        "configured reader was not found; refusing a different device",
-      );
+    if (!selected) throw Object.assign(new Error("configured reader was not found; refusing a different device"), { code: "READER_ID_NO_UNIQUE_MATCH" });
     const port = await openPort(mod, selected.path, reader.serial_baud_rate);
     attachPort(reader, port, selected.path, selected.device, null);
   } catch (error) {
     reader.state = "failed";
+    reader.failureCode = serialFailureCode(error);
     reader.attempts += 1;
     markState();
     log("bridge.error", {
@@ -1220,7 +1284,7 @@ function recordChoice(request, result, code) {
 // request in the ui folder and the agent, which owns the files, validates it
 // against the candidates it sees right now.
 function pollChoiceRequest() {
-  if (!cfg.uiDir || stopped) return false;
+  if (!cfg.uiDir || stopped || cfg.autoMultiReaders) return false;
   const file = path.join(cfg.uiDir, "reader-choice.request.json");
   let text;
   try {
@@ -1333,14 +1397,22 @@ async function autoTick(reader) {
       return;
     }
     if (stopped || hostState !== "ok") return;
-    reader.candidates = ports.map(usbPortInfo).filter(Boolean);
+    reader.candidates = ports
+      .map(usbPortInfo)
+      .filter(Boolean)
+      .filter((info) => !cfg.autoMultiReaders || allowedAutoReader(info));
     sameCandidates(reader);
     applyPendingChoice(reader);
     const wanted = reader.pin || reader.identity;
     if (reader.port) {
       const present = ports.some((port) => same(getPath(port), reader.activePath));
       if (!present) closeReaderPort(reader, "port_vanished");
-      else if (wanted && reader.activeUsb && !sameDevice(wanted, reader.activeUsb))
+      else if (
+        wanted &&
+        reader.activeUsb &&
+        (reader.candidates.filter((info) => sameDevice(wanted, info)).length !== 1 ||
+          !sameDevice(wanted, reader.activeUsb))
+      )
         closeReaderPort(reader, "another_reader_chosen");
       else return;
     }
@@ -1382,7 +1454,55 @@ function startAuto(reader) {
   reader.autoTimer = setInterval(() => autoTick(reader), cfg.autoPollMs);
   autoTick(reader);
 }
+async function autoMultiTick() {
+  if (stopped || hostState !== "ok") return;
+  let ports;
+  try {
+    ports = await listPorts(serialModule());
+  } catch (error) {
+    log("bridge.error", {
+      status: "serial.reader.list_failed",
+      reader_id: null,
+      message: error.message,
+    });
+    return;
+  }
+  const eligible = ports.map(usbPortInfo).filter(Boolean).filter(allowedAutoReader);
+  const counts = new Map();
+  eligible.forEach((info) => {
+    const key = autoIdentityKey(info);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  eligible.forEach((info) => {
+    // An absent serial cannot bind a physical reader, and a duplicate serial
+    // cannot distinguish two devices. In either case fail closed.
+    if (!info.serial_number || counts.get(autoIdentityKey(info)) !== 1) return;
+    const readerId = autoMultiReaderId(info);
+    if (readers.has(readerId)) return;
+    const identity = { ...info, source: "allowlist" };
+    const reader = newAutoReader(
+      {
+        reader_id: readerId,
+        serial_port: null,
+        scanner_device_id: null,
+        serial_baud_rate: legacy.serial_baud_rate,
+        serial_wait_ms: legacy.serial_wait_ms,
+        legacy: false,
+      },
+      identity,
+    );
+    readers.set(readerId, reader);
+    startAuto(reader);
+  });
+}
+function startAutoMulti() {
+  if (multiAutoTimer) return;
+  multiAutoTimer = setInterval(autoMultiTick, cfg.autoPollMs);
+  autoMultiTick();
+}
 function stopReaders() {
+  if (multiAutoTimer) clearInterval(multiAutoTimer);
+  multiAutoTimer = null;
   readers.forEach((reader) => {
     if (reader.retry) clearTimeout(reader.retry);
     reader.retry = null;
@@ -1495,6 +1615,8 @@ function connect() {
         : message;
     if (event === "scanner.registered" && payload.ok === false) {
       const code = String(payload.error_code || payload.code || "");
+      lastRegistrationError = ["SCANNER_AUTH_INVALID", "SCANNER_AUTH_NOT_CONFIGURED", "SCANNER_AUTH_SECRET_CONFIGURATION_INVALID", "SCANNER_HOST_ID_IN_USE"].includes(code) ? code : "SCANNER_REGISTRATION_REJECTED";
+      markState();
       if (code === "SCANNER_HOST_ID_IN_USE")
         enterHostState("host_conflict", "host.conflict", {
           error_code: code,
@@ -1510,6 +1632,7 @@ function connect() {
     } else if (event === "scanner.registered") {
       applyBinding(readBinding(payload), event);
       ready = true;
+      lastRegistrationError = null;
       registeredOnce = true;
       markState();
       log("bridge.status", {
@@ -1576,6 +1699,7 @@ if (cfg.stateFile || cfg.drainFile || cfg.uiDir)
     if (!exiting && cfg.stateFile) writeState();
   }, 1000);
 if (cfg.inputMode === "stdin") startStdin("configured stdin mode");
+else if (cfg.autoMultiReaders) startAutoMulti();
 else readers.forEach((reader) => startReader(reader));
 process.on("SIGINT", () => {
   stop();

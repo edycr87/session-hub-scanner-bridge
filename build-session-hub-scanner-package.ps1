@@ -43,6 +43,8 @@ try {
 
   $items = @(
     'bridge.js',
+    'scanner-reader-identity.js',
+    'scanner-enrollment-client.js',
     'README.md',
     'package.json',
     'package-lock.json',
@@ -53,7 +55,8 @@ try {
     'discover-session-hub-readers.ps1',
     'tray-session-hub-bridge.ps1',
     'diagnose-session-hub-scanner.ps1',
-    'diagnose-session-hub-scanner.js'
+    'diagnose-session-hub-scanner.js',
+    'migrate-legacy-session-hub-scanner.ps1'
   )
 
   foreach ($item in $items) {
