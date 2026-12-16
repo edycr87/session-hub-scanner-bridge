@@ -308,6 +308,14 @@ Notas:
 
 ## Dos lectores USB en la misma PC y el mismo carrito
 
+### Instalacion asistida de dos lectores en Windows
+
+Para una PC nueva, genera un ZIP con `build-session-hub-scanner-auto-package.ps1`, pasando el runtime portable de Windows y el servidor HTTPS del entorno. El ZIP incluye el punto de entrada `Instalar SessionHub.cmd`. Hay que extraer el ZIP completo antes de abrirlo.
+
+El asistente enumera los puertos USB serie, prepara dos identificadores logicos y pide elegir si hay mas de dos candidatos. Solo instala con dos identidades unicas. En la primera instalacion, solicita la clave de forma oculta y usa el instalador regular. Cuando se vuelve a ejecutar con una instalacion dual existente, conserva su servidor y asignaciones y verifica el estado de la tarea.
+
+El mensaje `Listos para vincular` exige un estado actualizado, dos COM abiertos y el registro del agente en el servidor. La vinculacion de cada lector se hace en el flujo correspondiente. Para verificar solo la deteccion, ejecuta `install-session-hub-scanner-auto.ps1 -BaseUrl https://<servidor> -CheckOnly` desde el paquete.
+
 El bridge soporta un proceso, un `host_id` y un binding compartido con varios lectores seriales. Cada lector se declara con un `reader_id` estable y su identidad física (`serial_port` y/o `scanner_device_id`). Si un lector configurado no aparece, falla cerrado para ese lector y los demás continúan.
 
 Identificá los dispositivos con `./discover-session-hub-readers.ps1` y conservá una sola instalación/task. Ejemplo:

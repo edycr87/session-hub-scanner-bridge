@@ -1,4 +1,4 @@
-﻿param(
+param(
   [string]$Root = 'C:\gestor_produccion\backend\tools\session-hub-scanner-bridge',
   [string]$TaskName = 'SessionHubScannerBridge',
   [string]$BridgeTaskName = 'SessionHubScannerBridge',
@@ -12,8 +12,16 @@
 
 $ErrorActionPreference = 'Stop'
 
+$createdTrayMutex = $false
+$trayMutex = [Threading.Mutex]::new($true, 'Local\SessionHubScannerBridge.Tray', [ref]$createdTrayMutex)
+if (-not $createdTrayMutex) {
+  $trayMutex.Dispose()
+  return
+}
+
 $bootstrapRoot = if (Test-Path $Root) { (Resolve-Path $Root).Path } else { $Root }
-$bootstrapLog = Join-Path $bootstrapRoot 'tray.log'
+$bootstrapUi = Join-Path $bootstrapRoot 'ui'
+$bootstrapLog = if (Test-Path -LiteralPath $bootstrapUi) { Join-Path $bootstrapUi 'tray.log' } else { Join-Path $bootstrapRoot 'tray.log' }
 
 function Write-BootstrapLog {
   param([string]$Message)
@@ -40,7 +48,7 @@ try {
 $root = (Resolve-Path $Root).Path
 $bridgeLog = Join-Path $root 'bridge.log'
 $runnerScript = Join-Path $root 'run-session-hub-bridge.ps1'
-$outErr = Join-Path $root 'tray.log'
+$outErr = $bootstrapLog
 $updateStatusPath = Join-Path $root 'update-status.json'
 $script:UpdateAlertShown = ''
 
@@ -48,6 +56,7 @@ $stateFilePath = Join-Path $root 'bridge-state.json'
 $uiPath = Join-Path $root 'ui'
 $script:DeclaredHostId = $HostId
 $script:BridgeState = $null
+$script:BridgeStateUpdatedUtc = [datetime]::MinValue
 $script:BridgeStateFresh = $false
 $script:SeenChoiceNonce = $null
 $script:SeenChoiceInitialized = $false
@@ -433,18 +442,26 @@ function Update-ConnectionStateFromLog {
 # folder is not writable the icon offers an explicit elevated retry.
 # ---------------------------------------------------------------------------
 function Read-BridgeStateFile {
-  $script:BridgeState = $null
-  $script:BridgeStateFresh = $false
-  if (-not (Test-Path -LiteralPath $stateFilePath)) { return }
   try {
-    $parsed = [System.IO.File]::ReadAllText($stateFilePath).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = [System.IO.File]::Open($stateFilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+    try {
+      $reader = [System.IO.StreamReader]::new($stream)
+      $parsed = $reader.ReadToEnd() | ConvertFrom-Json
+    } finally {
+      $stream.Dispose()
+    }
     $updated = [datetime]::Parse([string]$parsed.updated_at, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
     $script:BridgeState = $parsed
-    $script:BridgeStateFresh = (((Get-Date).ToUniversalTime() - $updated).TotalSeconds -lt 20)
+    $script:BridgeStateUpdatedUtc = $updated
     if ($parsed.host_id) { $script:HostId = [string]$parsed.host_id; $state.HostId = $script:HostId }
+  } catch [System.IO.FileNotFoundException] {
+    # The agent may still be starting or replacing the previous snapshot.
   } catch {
     Log-Text "No se pudo leer bridge-state.json: $($_.Exception.Message)"
   }
+  $age = ([datetime]::UtcNow - $script:BridgeStateUpdatedUtc).TotalSeconds
+  $script:BridgeStateFresh = $age -ge 0 -and $age -lt 20
 }
 
 function Get-ReaderLabel([string]$Code) {
@@ -459,11 +476,31 @@ function Get-ReaderLabel([string]$Code) {
   }
 }
 
+function Get-LiveReaders {
+  if ($script:BridgeStateFresh -and $script:BridgeState) {
+    $script:BridgeState.readers | Where-Object { $_ }
+  }
+}
+
+function Test-BridgeRegistration {
+  return ($script:BridgeStateFresh -and $script:BridgeState.host_state -eq 'ok' -and $script:BridgeState.ws_ready -eq $true)
+}
+
+function Get-ReaderIconState([object[]]$Readers) {
+  if ($script:BridgeStateFresh -and $script:BridgeState.host_state -ne 'ok') { return 'error' }
+  if (-not (Test-BridgeRegistration)) { return 'disconnected' }
+  if ($Readers.state -contains 'failed') { return 'error' }
+  if ($Readers.Count -eq 0 -or @($Readers | Where-Object { $_.state -ne 'open' -or -not $_.serial_port }).Count) {
+    return 'waiting'
+  }
+  return 'connected'
+}
+
 function Get-ReaderSummary {
   $summary = [PSCustomObject]@{ State = 'unknown'; Port = '-'; UsbId = '-'; Candidates = @(); HostState = 'ok' }
   if (-not $script:BridgeState -or -not $script:BridgeStateFresh) { return $summary }
   if ($script:BridgeState.host_state) { $summary.HostState = [string]$script:BridgeState.host_state }
-  $reader = @($script:BridgeState.readers)[0]
+  $reader = @(Get-LiveReaders)[0]
   if (-not $reader) { return $summary }
   $summary.State = [string]$reader.state
   if ($reader.serial_port) { $summary.Port = [string]$reader.serial_port }
@@ -649,6 +686,20 @@ function Get-UpdateStatusLine {
 }
 
 function Build-StatusText {
+  $readers = @(Get-LiveReaders)
+  if ($readers.Count -gt 1 -and $script:BridgeState.host_state -eq 'ok') {
+    $suffix = if (Test-BridgeRegistration) { '' } else { ' | sin registro' }
+    $details = @($readers | ForEach-Object {
+      ('{0} {1} {2}' -f $_.reader_id, $_.serial_port, (Get-ReaderLabel $_.state)) -replace ' +', ' '
+    }) -join ' | '
+    $tooltip = "$HostId | $details$suffix"
+    if ($tooltip.Length -le 63) { return $tooltip }
+    $details = @($readers | ForEach-Object {
+      $label = if ($_.serial_port) { $_.serial_port } else { $_.reader_id }
+      "$label $(Get-ReaderLabel $_.state)"
+    }) -join ' | '
+    return "$details$suffix"
+  }
   $conn = if ($state.Connected) { 'Conectado' } else { 'Desconectado' }
   # The tooltip is cut at 63 chars: a pending update goes first, short form.
   $updateLine = Get-UpdateStatusLine
@@ -838,7 +889,12 @@ function Get-StatusMessage {
   Read-BridgeStateFile
   $summary = Get-ReaderSummary
   $errorLine = if ($state.LastError) { "`nError: $($state.LastError)" } else { '' }
-  $readerLines = if ($state.ReaderStates.Count -gt 0) { ($state.ReaderStates.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key): $($_.Value.State) | $($_.Value.Port) | $($_.Value.Device) | ult=$($_.Value.LastScan)" }) -join "`n" } else { '(sin lectores seriales observados)' }
+  $readerLines = @(Get-LiveReaders | ForEach-Object {
+    $port = if ($_.serial_port) { $_.serial_port } else { '-' }
+    "$($_.reader_id): $(Get-ReaderLabel $_.state) | Puerto: $port"
+  }) -join "`n"
+  if (-not $readerLines) { $readerLines = '(sin estado actualizado)' }
+  $registro = if (Test-BridgeRegistration) { 'registrado' } else { 'sin registro' }
   $hostLine = switch ($summary.HostState) {
     'host_conflict' { 'CONFLICTO DE NOMBRE: otra instalacion usa este puesto; el agente no reintenta. Resolve el nombre duplicado y reinicia el agente.' }
     'superseded' { 'Reemplazado: la misma instalacion abrio otra conexion; este proceso no reconecta.' }
@@ -856,9 +912,9 @@ $candidateLines
 Task: $($state.BridgeTaskName)
 TaskState: $($taskState.task)
 Running: $($taskState.running_count)
-Conexión: $([bool]$state.Connected)
+Conexión del agente: $registro
 Scanner: $($state.LastDevice)
-Lectores (log):
+Lectores:
 $readerLines
 Binding: $($state.BindingStatus) | Target: $($state.BindingTarget) | Owner: $($state.BindingOwner)
 Último scan: $($state.LastScan)
@@ -869,30 +925,31 @@ Actualizacion: $(Get-UpdateStatusLine)
 "@
 }
 
+$script:LastNotifyStatus = ''
+function Update-ReaderIcon {
+  $iconState = Get-ReaderIconState -Readers @(Get-LiveReaders)
+  $tooltip = Build-StatusText
+  $status = "$iconState | $tooltip"
+  if ($script:LastNotifyStatus -eq $status) { return }
+  $notify.Icon = switch ($iconState) {
+    'connected' { $iconConnected }
+    'waiting' { $iconScan }
+    'error' { $iconError }
+    default { $iconDisconnected }
+  }
+  Set-NotifyTooltipText $tooltip
+  Log-Text "Bandeja: $status"
+  $script:LastNotifyStatus = $status
+}
+
 $timer.Add_Tick({
   try {
     Update-ConnectionStateFromLog
     Read-BridgeStateFile
-    $readerSummary = Get-ReaderSummary
-    if ($state.RecentScan -and $state.LastScanTs -and ((Get-Date) - $state.LastScanTs).TotalMilliseconds -lt $RecentScanMs) {
-      $notify.Icon = $iconScan
-    } else {
-      if ($readerSummary.HostState -ne 'ok') {
-        $notify.Icon = $iconError
-      } elseif (-not $state.Connected) {
-        $notify.Icon = $iconDisconnected
-      } elseif ($state.LastError -or $readerSummary.State -eq 'failed') {
-        $notify.Icon = $iconError
-      } elseif (@('waiting', 'ambiguous', 'disconnected') -contains $readerSummary.State) {
-        $notify.Icon = $iconScan
-      } else {
-        $notify.Icon = $iconConnected
-      }
-      $state.RecentScan = $false
-    }
+    Update-ReaderIcon
+    $state.RecentScan = $false
     Update-ReaderAlerts
 
-    Set-NotifyTooltipText (Build-StatusText)
     $updateLine = Get-UpdateStatusLine
     if ($updateLine -and $updateLine.StartsWith('ALERTA') -and $script:UpdateAlertShown -ne $updateLine) {
       $notify.BalloonTipTitle = 'SessionHub Scanner Bridge'
@@ -910,6 +967,8 @@ $timer.Add_Tick({
     }
 
   } catch {
+    $notify.Icon = $iconError
+    $script:LastNotifyStatus = ''
     Set-NotifyTooltipText 'SessionHub Scanner Bridge (error de estado)'
     Log-Text "tray error: $($_.Exception.Message)"
   }
@@ -919,8 +978,7 @@ try {
   $timer.Start()
   Read-BridgeStateFile
   Update-ConnectionStateFromLog -ForceTaskState
-  $notify.Icon = $iconDisconnected
-  Set-NotifyTooltipText (Build-StatusText)
+  Update-ReaderIcon
   Log-Text 'Tray message loop starting.'
 
   [void][System.Windows.Forms.Application]::Run($form)
@@ -930,6 +988,8 @@ try {
   Log-Text $_.InvocationInfo.PositionMessage
   throw
 } finally {
+  $trayMutex.ReleaseMutex()
+  $trayMutex.Dispose()
   $iconConnected.Dispose()
   $iconDisconnected.Dispose()
   $iconScan.Dispose()
