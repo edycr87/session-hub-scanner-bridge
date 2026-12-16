@@ -1,4 +1,4 @@
-﻿param(
+param(
   [Parameter(Position = 0)]
   [string]$HostId,
   [string]$KeepHostId = '',
@@ -592,6 +592,7 @@ Invoke-InstallPreflight -Cfg $config
 try {
   Invoke-Runner -Mode 'stop-tray-task' -RunnerPath $runner -Cfg @{
     TrayTaskName = $config.TrayTaskName
+    Root = $config.InstallRoot
   }
 } catch {
   # ignore if tray task not found

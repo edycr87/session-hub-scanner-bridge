@@ -719,6 +719,14 @@ function Register-Deferral {
 # Starting through the runner kills any running bridge (Stop-RunningBridge), so
 # the updater only starts when none is running.
 function Start-BridgeIfStopped {
+  # The scheduled runner waits for Node, so it can still be exiting after a drain.
+  $taskName = Get-BridgeTaskName
+  $deadline = (Get-Date).AddSeconds(10)
+  while ((Get-Date) -lt $deadline -and
+         (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State -eq 'Running' -and
+         @(Get-RunningBridgeProcessIds).Count -eq 0) {
+    Start-Sleep -Milliseconds 250
+  }
   if (@(Get-RunningBridgeProcessIds).Count -gt 0) {
     Trace-Update 'Start skipped: a bridge process is already running (never killed by the updater).'
     return

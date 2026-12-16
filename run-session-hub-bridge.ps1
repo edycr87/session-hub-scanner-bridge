@@ -21,7 +21,8 @@ param(
   [int]$SerialBaudRate = 9600,
   [int]$SerialWaitMs = 2000,
   [int]$TailLines = 200,
-  [int]$TrayPollMs = 1500
+  [int]$TrayPollMs = 1500,
+  [switch]$Supervise
 )
 
 $ErrorActionPreference = 'Stop'
@@ -153,10 +154,7 @@ function Resolve-InteractiveUser {
 }
 
 function Stop-RunningTrayProcesses {
-  $trayProcesses = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-    Where-Object {
-      $_.CommandLine -and $_.CommandLine -like "*tray-session-hub-bridge.ps1*"
-    }
+  $trayProcesses = @(Get-RunningTrayProcesses)
 
   if (-not $trayProcesses) {
     return
@@ -175,7 +173,7 @@ function Stop-RunningTrayProcesses {
 function Get-RunningTrayProcesses {
   $trayProcesses = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
-      $_.CommandLine -and $_.CommandLine -like "*tray-session-hub-bridge.ps1*"
+      $_.CommandLine -and $_.CommandLine.IndexOf($trayScript, [StringComparison]::OrdinalIgnoreCase) -ge 0
     }
   if (-not $trayProcesses) {
     return @()
@@ -209,6 +207,7 @@ function New-TaskActionArgumentString {
     ('"' + $scriptPath + '"'),
     '-Mode',
     'run',
+    '-Supervise',
     '-TaskName',
     ('"' + $TaskNameArg + '"'),
     '-Root',
@@ -544,22 +543,56 @@ function Start-Bridge {
   Stop-RunningBridge | Out-Null
 
   $bridgeCommand = Resolve-BridgeLaunchCommand
+  $retrySeconds = 2
+  do {
+    $startedAt = [datetime]::UtcNow
+    $bridgeProcess = $null
+    try {
+      $bridgeProcess = Start-Process -FilePath $bridgeCommand.FilePath `
+        -ArgumentList $bridgeCommand.ArgumentList `
+        -WorkingDirectory $root `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput $out `
+        -RedirectStandardError $err `
+        -PassThru
+    } catch {
+      if (-not $Supervise) { throw }
+      Trace-Runner "Bridge launch failed. RetryInSeconds=$retrySeconds Error=$($_.Exception.Message)"
+    }
 
-  $bridgeProcess = Start-Process -FilePath $bridgeCommand.FilePath `
-    -ArgumentList $bridgeCommand.ArgumentList `
-    -WorkingDirectory $root `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $out `
-    -RedirectStandardError $err `
-    -PassThru
+    if ($bridgeProcess) {
+      if ($Supervise) { $null = $bridgeProcess.Handle }
+      $bridgePid = $bridgeProcess.Id
+      Write-Host "Arrancado daemon de bridge en background con argumentos explícitos."
+      Write-Host ("PID: {0}" -f $bridgePid)
+      Write-Host "LOG: $out"
+      Write-Host "ERR: $err"
+      Write-Host "HostId: $HostId | Modo: $InputMode | Puerto: $(if ($SerialPort) { $SerialPort } else { '(deteccion automatica)' }) | Runtime: $($bridgeCommand.Mode)"
+      Trace-Runner "Bridge started. PID=$bridgePid Runtime=$($bridgeCommand.Mode)"
+      if (-not $Supervise) { return }
 
-  $bridgePid = $bridgeProcess.Id
-  Write-Host "Arrancado daemon de bridge en background con argumentos explícitos."
-  Write-Host ("PID: {0}" -f $bridgePid)
-  Write-Host "LOG: $out"
-  Write-Host "ERR: $err"
-  Write-Host "HostId: $HostId | Modo: $InputMode | Puerto: $(if ($SerialPort) { $SerialPort } else { '(deteccion automatica)' }) | Runtime: $($bridgeCommand.Mode)"
-  Trace-Runner "Bridge started. PID=$bridgePid Runtime=$($bridgeCommand.Mode)"
+      $bridgeProcess.WaitForExit()
+      $exitCode = $bridgeProcess.ExitCode
+      $bridgeProcess.Dispose()
+      if ($exitCode -eq 0) {
+        try {
+          $stateFile = Join-Path $root 'bridge-state.json'
+          $bridgeState = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json
+          if ($bridgeState.pid -eq $bridgePid -and $bridgeState.drained -eq $true -and $bridgeState.exit_reason -eq 'drain') {
+            Trace-Runner "Bridge stopped for OTA drain. PID=$bridgePid"
+            return
+          }
+        } catch {
+          Trace-Runner "Could not confirm OTA drain for bridge PID=$bridgePid"
+        }
+      }
+      if (([datetime]::UtcNow - $startedAt).TotalSeconds -ge 60) { $retrySeconds = 2 }
+      Trace-Runner "Bridge exited unexpectedly. PID=$bridgePid ExitCode=$exitCode RetryInSeconds=$retrySeconds"
+    }
+
+    Start-Sleep -Seconds $retrySeconds
+    $retrySeconds = [Math]::Min($retrySeconds * 2, 60)
+  } while (-not (Test-OtaActivationInProgress))
 }
 
 function Ensure-TaskAction {
@@ -589,7 +622,9 @@ function Ensure-TaskAction {
     -Argument $arguments
   $trigger = New-ScheduledTaskTrigger -AtStartup
   $logonTrigger = New-ScheduledTaskTrigger -AtLogOn
-  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 20 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 20 `
+    -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -MultipleInstances IgnoreNew -Hidden
   $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($trigger, $logonTrigger) -Settings $settings -Principal $principal | Out-Null
